@@ -52,15 +52,18 @@ const TYPES = {
   test: { title: '其他变更', rank: 3 },
   other: { title: '其他变更', rank: 3 },
 };
+// 按 title 聚合:chore/ci/docs/test/other 同属"其他变更",分桶键必须与
+// 输出小节一致,否则同标题组会拆成多个重复小节。
 const groups = new Map();
 for (const { sha, subject } of lines) {
   const m = /^(\w+)(?:\([^)]*\))?(!)?:\s*(.+)$/.exec(subject);
   const type = m ? (TYPES[m[1]] ? m[1] : 'other') : 'other';
-  const g = groups.get(type) ?? { ...TYPES[type], items: [] };
+  const { title, rank } = TYPES[type];
+  const g = groups.get(title) ?? { title, rank, items: [] };
   const desc = m ? m[3] : subject;
   const bang = m ? m[2] : '';
   g.items.push(`- ${bang ? `**${desc}**（含破坏性变更）` : desc} (${sha})`);
-  groups.set(type, g);
+  groups.set(title, g);
 }
 
 const parts = [];
