@@ -9,10 +9,17 @@ import { absolutizeLink, extractArticleText, extractIweixinResults, extractRealU
 import type { LinksResolveResult, LinkResolveRow, RawSearchRow, ResolvedConfig, SearchPageResult, SearchRow } from './types.js'
 
 /**
+ * 内置默认 UA 的浏览器大版本号:UA 与 sec-ch-ua 共用的单一版本来源,
+ * 升级默认 UA 时只改此处,两处指纹自然同步(黑名单定期拉黑过期版本,
+ * 默认值需随发版滚动更新)。
+ */
+const BROWSER_MAJOR_VERSION = 142
+
+/**
  * 默认浏览器 User-Agent(可经 `Config.userAgent` 覆盖)。
  * 现代浏览器更新频繁,过期 UA 本身就是反爬特征,故保持可配置。
  */
-export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0'
+export const DEFAULT_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${BROWSER_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${BROWSER_MAJOR_VERSION}.0.0.0`
 
 const SEARCH_URL = 'https://weixin.sogou.com/weixin'
 const HOME_URL = 'https://weixin.sogou.com/'
@@ -49,12 +56,12 @@ const NAVIGATE_FETCH_METADATA_HEADERS: Readonly<Record<string, string>> = {
 }
 
 /**
- * 默认 UA(Chrome/Edge 142)对应的客户端提示头(sec-ch-ua)。
- * `Config.userAgent` 被覆盖时仍以此为基础值——版本轻微不匹配
- * 仍远好于整体缺失这些头。
+ * 默认 UA(Chrome/Edge,版本见 {@link BROWSER_MAJOR_VERSION})对应的客户端
+ * 提示头(sec-ch-ua)。`Config.userAgent` 被覆盖时仍以此为基础值——版本轻微
+ * 不匹配仍远好于整体缺失这些头。
  */
 const CLIENT_HINT_HEADERS: Readonly<Record<string, string>> = {
-  'sec-ch-ua': '"Chromium";v="142", "Microsoft Edge";v="142", "Not?A_Brand";v="24"',
+  'sec-ch-ua': `"Chromium";v="${BROWSER_MAJOR_VERSION}", "Microsoft Edge";v="${BROWSER_MAJOR_VERSION}", "Not?A_Brand";v="24"`,
   'sec-ch-ua-mobile': '?0',
   'sec-ch-ua-platform': '"Windows"',
 }
