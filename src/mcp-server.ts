@@ -10,7 +10,7 @@
  * @module dsh-wechat-mp-search/mcp-server
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
@@ -235,8 +235,18 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
 }
 
 // 仅在作为 CLI 直接执行时启动 stdio 服务;被 import(如测试)时不自动连接。
-// 配置读取/解析/校验失败时向 stderr 输出一行明确原因并退出非零,便于在 MCP 客户端日志中排查。
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// .bin 与 npx 经 symlink 启动,Node >= 20 不再 realpath argv[1],
+// 必须把入口 realpath 后再与 import.meta.url 比较,否则入口会静默不启动。
+function isDirectRun(): boolean {
+  if (process.argv[1] === undefined) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+  } catch {
+    return false
+  }
+}
+
+if (isDirectRun()) {
   main().catch((err: unknown) => {
     console.error('[dsh-wechat-mp-search]', err instanceof Error ? err.message : err)
     process.exit(1)
