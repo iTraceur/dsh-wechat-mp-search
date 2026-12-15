@@ -44,7 +44,7 @@ export interface Config {
   retryDelayMs?: number
   /** 单次搜索的最大尝试次数(含首次),命中拦截后按指数退避重建会话重试。默认 3。 */
   maxSearchAttempts?: number
-  /** 搜狗请求使用的 User-Agent;空串回退内置默认值。 */
+  /** 搜狗请求使用的 User-Agent;空串回退内置默认值。搜狗会拉黑过期 UA,升级后仍整站 blocked 时优先更新此项。 */
   userAgent?: string
   /** 文章正文 LRU 缓存容量(条);0 表示禁用缓存。默认 32。 */
   articleCacheCapacity?: number

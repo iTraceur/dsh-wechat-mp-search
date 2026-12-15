@@ -9,3 +9,5 @@
       #   pageDelayJitterMs: 1000
       #   retryDelayMs: 2500
       #   maxPages: 30
+      #   # 搜狗会拉黑过期 UA;整站 blocked 时可配置为本机真实浏览器 UA
+      #   userAgent: ''

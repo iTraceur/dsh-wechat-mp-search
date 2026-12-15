@@ -1,7 +1,7 @@
 {
   "name": "dsh-wechat-mp-search",
   "version": "0.2.0",
-  "description": "微信公众号搜狗搜索及文章正文抓取 dsh 插件",
+  "description": "微信公众号搜狗搜索及文章正文抓取 dsh 插件，同构 MCP server 入口",
   "keywords": [
     "wechat",
     "weixin",

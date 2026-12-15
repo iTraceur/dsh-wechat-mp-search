@@ -37,11 +37,12 @@
 
 1. **会话预热与跨页复用**：发起搜索前先请求一次搜狗首页建立会话；整个聚合过程（`weixin_search_all`）跨页共享同一会话，而非每页弃旧建新——频繁更换会话本身就是机器人特征，也省去每页一次首页请求。
 2. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给 `weixin.sogou.com`，也只从该域采集。
-3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置 UA（Chrome/Edge 142）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。
+3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置默认 UA（近期 Chrome/Edge 版本，随发版更新）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。
 4. **请求间限速抖动**：链接解析之间使用 `linkDelayMs` + `[0, linkDelayJitterMs)` 随机抖动延迟；`weixin_search_all` 翻页之间使用 `pageDelayMs` + `[0, pageDelayJitterMs)` 随机抖动延迟。
-5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
+5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征，含 200 + 空响应体的软拒绝形态），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
 6. **`max_pages` 硬上限**：`weixin_search_all` 的 `max_pages` 参数无法突破插件配置项 `maxPages`（默认 30）。
 7. **文章正文 LRU 缓存**：同链接重复抓取直接命中缓存（`articleCacheCapacity`，默认 32，0 禁用）。缓存没有过期时间——公众号文章发布后基本不变；如需强制刷新，重启进程或临时将容量设为 0。
+8. **UA 可配置（应对 UA 黑名单）**：搜狗会拉黑过期版本或被广泛复制的 UA 串（0.1.x 内置 UA 即因此被整站 302 拦截，见 issue #1）。默认 UA 为发版时点的近期 Chrome/Edge 版本，随发版滚动更新；升级后仍遇整站 `blocked: true` 时，优先尝试将 `userAgent` 配置为本机真实浏览器 UA。
 
 跳转由本插件手动跟随（上限 5 跳）而非交给 fetch 的 `redirect: 'follow'`：跨域跳转目标因此拿不到会话 cookie，其下发的 `Set-Cookie` 也不会被收进 jar。这两点是代码里的显式约束，而不是依赖运行时的隐式行为——`follow` 只暴露最终响应的 `Set-Cookie`，而中间跳转响应上的会被丢弃；jar 又是扁平的 name→value、不区分 domain，混入第三方域的 cookie 后会被随后的搜狗域请求一起发回。
 
@@ -49,7 +50,7 @@
 
 两个字段分工明确，避免把失败伪装成“搜索无结果”：
 
-- `blocked: true`：搜狗在拦我们。命中反爬验证页，或返回 `403`/`429`/`503` 这类明确的拒绝/限流状态码，且按指数退避重建会话重试至用尽（默认 3 次）后仍然失败；此时附带 `retry_after_seconds`。
+- `blocked: true`：搜狗在拦我们。命中反爬验证页（含 200 + 空响应体的软拒绝），或返回 `403`/`429`/`503` 这类明确的拒绝/限流状态码，且按指数退避重建会话重试至用尽（默认 3 次）后仍然失败；此时附带 `retry_after_seconds`。
 - `error`（可选，存在即表示本次调用失败）：传输层异常（超时、DNS、连接失败）或非预期状态码（如 `500`）。此时 `results` 必为空数组。
 - 两者都没有且 `results` 为空：搜索**确实**没有结果。
 
@@ -65,7 +66,7 @@
 | `pageDelayMs` / `pageDelayJitterMs` | `1000` / `1000` | 翻页之间的最小延迟与随机抖动上限。                           |
 | `retryDelayMs`                      | `2500`          | 指数退避的基准延迟（毫秒）：第 n 次重试前约等待 `retryDelayMs × 2^(n-1)`。 |
 | `maxSearchAttempts`                 | `3`             | 单次搜索命中反爬后的最大尝试次数（含首次）。                 |
-| `userAgent`                         | 内置 Chrome/Edge 142 | 搜狗请求使用的 User-Agent；空串回退内置默认值。              |
+| `userAgent`                         | 内置默认 UA（近期 Chrome/Edge，随发版更新） | 搜狗请求使用的 User-Agent；空串回退内置默认值。              |
 | `articleCacheCapacity`              | `32`            | 文章正文 LRU 缓存容量（条）；0 表示禁用。                    |
 | `maxPages`                          | `30`            | `weixin_search_all` 的 `max_pages` 硬上限。                  |
 
