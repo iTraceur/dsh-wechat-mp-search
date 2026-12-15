@@ -680,3 +680,40 @@ describe('doSearch iweixin 结构自检', () => {
     warnSpy.mockRestore()
   })
 })
+
+describe('指纹头与自定义 UA', () => {
+  /** 从预热请求(首个 fetch 调用)提取请求头。 */
+  function warmupHeaders(): Record<string, string> {
+    return fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+  }
+
+  it('内置默认 UA:请求携带成套的 sec-ch-ua 客户端提示头', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ body: SEARCH_PAGE_HTML }))
+      .mockResolvedValue(mockResponse({ body: LINK_REDIRECT_HTML }))
+
+    await doSearch({ ...FAST_CONFIG, userAgent: DEFAULT_CONFIG.userAgent }, '测试关键词', 1)
+
+    const headers = warmupHeaders()
+    expect(headers['User-Agent']).toBe(DEFAULT_CONFIG.userAgent)
+    expect(headers['sec-ch-ua']).toContain(String(142))
+    expect(headers['sec-ch-ua-mobile']).toBeDefined()
+    expect(headers['sec-ch-ua-platform']).toBeDefined()
+  })
+
+  it('自定义 UA:整体省略 sec-ch-ua 指纹头,不发送无法对齐的矛盾指纹', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ body: SEARCH_PAGE_HTML }))
+      .mockResolvedValue(mockResponse({ body: LINK_REDIRECT_HTML }))
+
+    await doSearch({ ...FAST_CONFIG, userAgent: 'test-agent' }, '测试关键词', 1)
+
+    const headers = warmupHeaders()
+    expect(headers['User-Agent']).toBe('test-agent')
+    expect(headers['sec-ch-ua']).toBeUndefined()
+    expect(headers['sec-ch-ua-mobile']).toBeUndefined()
+    expect(headers['sec-ch-ua-platform']).toBeUndefined()
+  })
+})

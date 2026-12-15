@@ -56,9 +56,10 @@ const NAVIGATE_FETCH_METADATA_HEADERS: Readonly<Record<string, string>> = {
 }
 
 /**
- * 默认 UA(Chrome/Edge,版本见 {@link BROWSER_MAJOR_VERSION})对应的客户端
- * 提示头(sec-ch-ua)。`Config.userAgent` 被覆盖时仍以此为基础值——版本轻微
- * 不匹配仍远好于整体缺失这些头。
+ * 内置默认 UA(Chrome/Edge,版本见 {@link BROWSER_MAJOR_VERSION})对应的
+ * 客户端提示头(sec-ch-ua)。指纹与默认 UA 成套:仅在 UA 为内置默认值时
+ * 随请求发送;用户覆盖 UA 后版本无从对齐,发送矛盾指纹反而暴露伪造特征。
+ * (2026-12 实测搜狗不校验这些头,省略不影响通过。)
  */
 const CLIENT_HINT_HEADERS: Readonly<Record<string, string>> = {
   'sec-ch-ua': `"Chromium";v="${BROWSER_MAJOR_VERSION}", "Microsoft Edge";v="${BROWSER_MAJOR_VERSION}", "Not?A_Brand";v="24"`,
@@ -191,7 +192,9 @@ function searchHeaders(cfg: ResolvedConfig, query: string, page: number): Record
 function browserHeaders(cfg: ResolvedConfig, referer?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'User-Agent': cfg.userAgent,
-    ...CLIENT_HINT_HEADERS,
+    // Client Hints 指纹与内置默认 UA 成套:用户覆盖 UA 时整体省略,
+    // 而非发送无法对齐的矛盾指纹(见 CLIENT_HINT_HEADERS 注释)。
+    ...(cfg.userAgent === DEFAULT_CONFIG.userAgent ? CLIENT_HINT_HEADERS : {}),
     Accept: HTML_ACCEPT,
     'Accept-Language': HTML_ACCEPT_LANGUAGE,
     ...NAVIGATE_FETCH_METADATA_HEADERS,

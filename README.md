@@ -37,7 +37,7 @@
 
 1. **会话预热与跨页复用**：发起搜索前先请求一次搜狗首页建立会话；整个聚合过程（`weixin_search_all`）跨页共享同一会话，而非每页弃旧建新——频繁更换会话本身就是机器人特征，也省去每页一次首页请求。
 2. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给 `weixin.sogou.com`，也只从该域采集。
-3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置默认 UA（近期 Chrome/Edge 版本，随发版更新）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。
+3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置默认 UA（近期 Chrome/Edge 版本，随发版更新）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。`userAgent` 被自定义时插件整体省略 `sec-ch-ua` 系列指纹头（版本无从对齐，不发矛盾指纹），`Sec-Fetch-*` 等仍保留。
 4. **请求间限速抖动**：链接解析之间使用 `linkDelayMs` + `[0, linkDelayJitterMs)` 随机抖动延迟；`weixin_search_all` 翻页之间使用 `pageDelayMs` + `[0, pageDelayJitterMs)` 随机抖动延迟。
 5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征，含 200 + 空响应体的软拒绝形态），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
 6. **`max_pages` 硬上限**：`weixin_search_all` 的 `max_pages` 参数无法突破插件配置项 `maxPages`（默认 30）。
