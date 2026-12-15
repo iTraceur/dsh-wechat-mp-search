@@ -14,14 +14,22 @@
 
 | 工具名                       | 参数                                                     | 说明                                                         |
 | ---------------------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
-| `weixin_search`              | `query: string`（必填）、`page?: number`（默认 1）、`resolve_urls?: boolean`（默认 true） | 搜索单页结果，返回 `{ results, blocked, retry_after_seconds?, error? }`。 |
-| `weixin_search_all`          | `query: string`（必填）、`max_pages?: number`（默认 10）、`resolve_urls?: boolean`（默认 true） | 按页翻页搜索，直到达到页数上限、空页、命中反爬拦截或某页出错；`max_pages` 会被插件配置的硬上限（`maxPages`）截断。 |
+| `weixin_search`              | `query: string`（必填）、`page?: number`（默认 1）、`resolve_urls?: boolean`（默认 true） | 搜索单页结果，返回 `{ results, blocked, retry_after_seconds?, error?, single_page? }`。搜狗改版后单页即全部结果（`single_page: true`）。 |
+| `weixin_search_all`          | `query: string`（必填）、`max_pages?: number`（默认 10）、`resolve_urls?: boolean`（默认 true） | 聚合搜索结果，直到达到页数上限、空页、命中反爬拦截或某页出错；`max_pages` 会被插件配置的硬上限（`maxPages`）截断。搜狗改版后首页即全部结果，本工具在首页后自动停止。 |
 | `get_weixin_article_content` | `real_url: string`（必填）、`referer?: string`           | 抓取文章正文纯文本；失败时返回 `获取文章内容失败: ...` 字符串而非抛异常。同链接重复抓取命中 LRU 缓存。 |
-| `resolve_weixin_links`       | `links: string[]`（必填，最多 50 条）                    | 批量还原搜狗跳转链接为真实链接，返回 `{ results: [{ link, real_url }] }`；适合对 `resolve_urls: false` 的搜索结果按需补齐。 |
+| `resolve_weixin_links`       | `links: string[]`（必填，最多 50 条）                    | 批量还原搜狗跳转链接为真实链接；微信直链（`mp.weixin.qq.com`）输入原样透传。返回 `{ results: [{ link, real_url }] }`；适合对 `resolve_urls: false` 的搜索结果按需补齐。 |
 
-`weixin_search`/`weixin_search_all` 返回的每条结果字段：`title`、`link`（搜狗跳转链接）、`real_url`（还原后的微信公众号真实链接，`resolve_urls` 为 false 或解析失败时为空串）、`account`（公众号名称，缺失为空串）、`snippet`（结果摘要，缺失为空串）、`publish_time`（取自该条结果所属的结果块，缺失为空串）、`page`。`blocked` 为 true 时附带 `retry_after_seconds`（按退避策略估算的建议等待秒数）。
+`weixin_search`/`weixin_search_all` 返回的每条结果字段：`title`、`link`（文章链接：搜狗改版后为微信签名直链，与 `real_url` 相同；旧结构为搜狗跳转链接）、`real_url`（微信公众号真实链接，新结构下与 `link` 相同；旧结构在 `resolve_urls` 为 false 或解析失败时为空串）、`account`（公众号名称，缺失为空串）、`snippet`（结果摘要，缺失为空串）、`publish_time`（取自该条结果所属的结果块，缺失为空串）、`page`。顶层另有 `single_page`（改版后新结构下为 `true`：首页即全部结果，无需翻页）。`blocked` 为 true 时附带 `retry_after_seconds`（按退避策略估算的建议等待秒数）。
 
-`resolve_urls: false` 可跳过逐条解析（每条约 0.2-0.6s），大幅缩短多页聚合耗时；事后用 `resolve_weixin_links` 对需要的条目单独还原。
+`resolve_urls: false` 可跳过逐条解析（每条约 0.2-0.6s），大幅缩短多页聚合耗时；事后用 `resolve_weixin_links` 对需要的条目单独还原。搜狗改版后结果已是直链，该参数在新结构下无实际作用（no-op），仅为兼容保留。
+
+## 搜狗 2026-12 整站改版适配
+
+搜狗微信搜索已于 2026-12 整站改版（`weixin.sogou.com/weixin` 302 跳转至 `www.sogou.com/iweixin`，旧版 `news-list` 等结构锚点全部消失），本插件已适配新结构（`result-card` 结果卡）：
+
+- **直链结果**：结果卡直接携带 `mp.weixin.qq.com` 签名直链，`link` 与 `real_url` 相同，无需逐条解析跳转页；`single_page: true` 表示首页即全部结果（实测约 50 条，搜狗已忽略 `page` 参数，翻页返回相同内容）。检测到旧结构时自动回退旧解析路径，两套逻辑按页面结构分流。
+- **直链短时效**：签名直链通常数分钟内过期，拿到结果后请尽快用 `get_weixin_article_content` 消费；过期（"参数错误"提示页，返回重新搜索指引）或微信要求环境验证（`appmsgcaptcha` / "当前环境异常" / `secitptpage/verify.html` 拦截页）时，工具返回说明文案而不重试——合规边界内不做任何绕过，请改在浏览器中打开该链接完成验证。普通形态的文章链接（`https://mp.weixin.qq.com/s?__biz=...`，如从微信客户端复制）不受影响。
+- **已知限制（推荐流兜底）**：乱码词等"无结果"查询会返回搜狗的兜底推荐流（约 50 条与查询无关的热门文章），其页面结构与真实结果完全一致，本插件无法与真结果区分，将原样返回；调用方需自行核验结果与查询的相关性。
 
 ## 反爬 / 限流策略
 
@@ -74,7 +82,7 @@ dsh 的兼容性护栏（`pluginCompatibilityWarning`）只校验 `@deepseek-ai/
 1. caret 的范围不会跨 minor：`^0.1.1-rc.2` 不含 0.2.x，所以 dsh 升级到 0.2.0 后必须显式补上 `^0.2.0-rc.x`，否则就会被拦下（这正是 0.1.0 遇到的问题）；
 2. 0.2.x 的下界取 `rc.1` 而非 `rc.2`：`^0.2.0-rc.2` 会把仍在 `0.2.0-rc.1` 的运行时判成不兼容。
 
-下界是**实测**出来的：0.1.1-rc.2、0.2.0-rc.1、0.2.0-rc.2 三个版本各自安装后，`tsc -p tsconfig.test.json` 与 `vitest run` 全部通过（用例数随版本演进增长，当前为 107 个；`devDependencies` 现固定在 0.2.0-rc.2）。升级 dsh 的 minor 线时，请同步更新 `devDependencies` 里的 `@deepseek-ai/dsh-tools`，让类型检查跟得上运行时。
+下界是**实测**出来的：0.1.1-rc.2、0.2.0-rc.1、0.2.0-rc.2 三个版本各自安装后，`tsc -p tsconfig.test.json` 与 `vitest run` 全部通过（用例数随版本演进增长；`devDependencies` 现固定在 0.2.0-rc.2）。升级 dsh 的 minor 线时，请同步更新 `devDependencies` 里的 `@deepseek-ai/dsh-tools`，让类型检查跟得上运行时。
 
 ## 安装
 

@@ -16,6 +16,15 @@ export function fixture(name: string): string {
 /** link-redirect.html 跳转页解析出的真实文章链接;各 spec 的「还原成功」断言共用。 */
 export const REAL_URL = 'https://mp.weixin.qq.com/s?__biz=MjM5NDgwNTE1MQ==&mid=22441122&idx=1&sn=abc123def456'
 
+/** 压平各延迟参数为零,让走抖动限速路径的用例保持毫秒级耗时;各 spec 零延迟配置的单点来源。 */
+export const FAST_DELAYS = {
+  pageDelayMs: 0,
+  pageDelayJitterMs: 0,
+  linkDelayMs: 0,
+  linkDelayJitterMs: 0,
+  retryDelayMs: 0,
+}
+
 /** {@link mockResponse} 的可配置项。 */
 export interface MockResponseInit {
   status?: number

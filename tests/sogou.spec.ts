@@ -1,20 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_CONFIG, doArticle, doSearch, doSearchAll, jitterDelay, resolveConfig, resolveRealUrlDetailed } from '../src/sogou.ts'
+import { DEFAULT_CONFIG, doArticle, doSearch, doSearchAll, jitterDelay, resolveConfig, resolveLinks, resolveRealUrlDetailed } from '../src/sogou.ts'
 import type { ResolvedConfig } from '../src/types.ts'
-import { fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
+import { FAST_DELAYS, fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
 
+/** 零延迟基线自 FAST_DELAYS 派生,新增延迟参数无需再逐 spec 同步;覆盖字段保持测试语义。 */
 const FAST_CONFIG: ResolvedConfig = {
+  ...DEFAULT_CONFIG,
+  ...FAST_DELAYS,
   requestTimeoutMs: 5000,
-  maxOutputBytes: 8_000_000,
-  linkDelayMs: 0,
-  linkDelayJitterMs: 0,
-  pageDelayMs: 0,
-  pageDelayJitterMs: 0,
-  retryDelayMs: 0,
   maxSearchAttempts: 2,
   userAgent: 'test-agent',
   articleCacheCapacity: 0,
-  maxPages: 30,
 }
 
 /** 一个只含单条结果的最小搜索结果页,用于精简的 cookie 累积测试。 */
@@ -26,6 +22,11 @@ const ONE_ROW_SEARCH_HTML = `
 const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 const SEARCH_PAGE_HTML = fixture('search-page.html')
 const ANTISPIDER_HTML = fixture('search-page-antispider.html')
+const IWEIXIN_HTML = fixture('iweixin-search-page.html')
+/** iweixin 新结构的搜索落点 URL(doSearch 的 302 跟随目标)。 */
+const IWEIXIN_URL = 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=%E6%B5%8B%E8%AF%95%E5%85%B3%E9%94%AE%E8%AF%8D'
+/** fixture 卡片一直链解码后的形态(`&amp;` 实体已被解析层还原为 `&`)。 */
+const IWEIXIN_CARD1_LINK = 'http://mp.weixin.qq.com/s?src=11&timestamp=1797354359&ver=7150&signature=FAKE_SIG_CARD1&new=1'
 
 let fetchMock: ReturnType<typeof vi.fn>
 
@@ -276,6 +277,68 @@ describe('doSearch', () => {
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/weixin')
     expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/weixin')
   })
+
+  it('iweixin 新结构:result-card 直链即真实链接,不再逐条解析跳转页', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ status: 302, location: IWEIXIN_URL, body: '' }))
+      .mockResolvedValueOnce(mockResponse({ url: IWEIXIN_URL, body: IWEIXIN_HTML }))
+
+    const result = await doSearch(FAST_CONFIG, '测试关键词', 1)
+
+    expect(result.blocked).toBe(false)
+    expect(result.single_page).toBe(true)
+    expect(result.results).toHaveLength(3)
+    expect(result.results[0]?.link).toBe(IWEIXIN_CARD1_LINK)
+    expect(result.results[0]?.real_url).toBe(IWEIXIN_CARD1_LINK)
+    // 1 次预热 + 302 跟随落点一次;逐条解析不再发生。
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('iweixin 新结构:resolve_urls=false 同样返回完整直链(还原本身是 no-op)', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ status: 302, location: IWEIXIN_URL, body: '' }))
+      .mockResolvedValueOnce(mockResponse({ url: IWEIXIN_URL, body: IWEIXIN_HTML }))
+
+    const result = await doSearch(FAST_CONFIG, '测试关键词', 1, undefined, false)
+
+    expect(result.results[0]?.real_url).toBe(IWEIXIN_CARD1_LINK)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('搜索页 200 空响应体(软拒绝)按拦截退避重试', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 空体软拒绝
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 重建会话预热
+      .mockResolvedValueOnce(mockResponse({ body: ONE_ROW_SEARCH_HTML }))
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+
+    const result = await doSearch(FAST_CONFIG, '测试关键词', 1)
+
+    expect(result.blocked).toBe(false)
+    expect(result.results).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+  })
+
+  it('搜索请求被重定向到验证码页(finalUrl 含 antispider)按拦截退避重试', async () => {
+    const CAPTCHA_URL = 'https://weixin.sogou.com/antispider/SogouWebAntispider'
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ status: 302, location: CAPTCHA_URL, body: '' }))
+      .mockResolvedValueOnce(mockResponse({ url: CAPTCHA_URL, body: '<html><body>hello</body></html>' }))
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 重建会话预热
+      .mockResolvedValueOnce(mockResponse({ body: ONE_ROW_SEARCH_HTML }))
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+
+    const result = await doSearch(FAST_CONFIG, '测试关键词', 1)
+
+    expect(result.blocked).toBe(false)
+    expect(result.results).toHaveLength(1)
+    // 第 1 次尝试 3 次(预热+302+落点)+ 第 2 次尝试 3 次。
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+  })
 })
 
 describe('resolveRealUrlDetailed', () => {
@@ -352,6 +415,22 @@ describe('doSearchAll 失败传播', () => {
   })
 })
 
+describe('doSearchAll iweixin 新结构', () => {
+  it('单页即全部结果:首页返回直链结果后不再翻页', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 第 1 页预热
+      .mockResolvedValueOnce(mockResponse({ status: 302, location: IWEIXIN_URL, body: '' }))
+      .mockResolvedValueOnce(mockResponse({ url: IWEIXIN_URL, body: IWEIXIN_HTML }))
+
+    const result = await doSearchAll(FAST_CONFIG, '测试关键词', 5)
+
+    expect(result.blocked).toBe(false)
+    expect(result.single_page).toBe(true)
+    expect(result.results).toHaveLength(3)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+})
+
 describe('doSearchAll 跨页去重', () => {
   it('链接相同的行只保留首次出现的一条(resolve_urls: false 时按跳转链接去重)', async () => {
     const LINK_A = '/link?url=aaa'
@@ -397,6 +476,52 @@ describe('doSearchAll 会话复用', () => {
     // 1 次预热 + 2 页搜索 + 2 次链接解析;两页同链接跨页去重后仅 1 条。
     expect(fetchMock).toHaveBeenCalledTimes(5)
     expect(result.results).toHaveLength(1)
+  })
+})
+
+describe('resolveLinks iweixin 直链', () => {
+  it('微信直链输入原样透传为真实链接,不发解析请求', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML })) // 搜狗跳转链接照旧解析
+
+    const result = await resolveLinks(FAST_CONFIG, [IWEIXIN_CARD1_LINK, '/link?url=abc'])
+
+    expect(result.results[0]).toEqual({ link: IWEIXIN_CARD1_LINK, real_url: IWEIXIN_CARD1_LINK })
+    expect(result.results[1]?.real_url).toBe(REAL_URL)
+    // 1 次预热 + 仅搜狗跳转链接的一次解析;直链不产生请求。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('大小写变体的微信直链同样透传(host 判定走 URL 解析,自动小写)', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: '' })) // 仅预热
+    const upper = 'HTTP://MP.WEIXIN.QQ.COM/s?src=11&timestamp=1&signature=SIG'
+
+    const result = await resolveLinks(FAST_CONFIG, [upper])
+
+    expect(result.results[0]).toEqual({ link: upper, real_url: upper })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('doArticle http 直链协议升级', () => {
+  it('iweixin 新结构的 http://mp.weixin.qq.com 直链升级为 https 后请求', async () => {
+    fetchMock.mockResolvedValue(mockResponse({ body: '<div id="js_content"><p>直链正文</p></div>' }))
+
+    const text = await doArticle(FAST_CONFIG, 'http://mp.weixin.qq.com/s?src=11&timestamp=1&signature=SIG', undefined)
+
+    expect(text).toContain('直链正文')
+    const calledUrl = String(fetchMock.mock.calls[0]?.[0])
+    expect(calledUrl.startsWith('https://mp.weixin.qq.com/')).toBe(true)
+  })
+
+  it('大小写变体 http 直链同样识别并升级(host 判定走 URL 解析,自动小写)', async () => {
+    fetchMock.mockResolvedValue(mockResponse({ body: '<div id="js_content"><p>大写直链正文</p></div>' }))
+
+    const text = await doArticle(FAST_CONFIG, 'HTTP://MP.WEIXIN.QQ.COM/s?src=11&timestamp=1&signature=SIG', undefined)
+
+    expect(text).toContain('大写直链正文')
+    expect(String(fetchMock.mock.calls[0]?.[0]).startsWith('https://mp.weixin.qq.com/')).toBe(true)
   })
 })
 
@@ -463,6 +588,37 @@ describe('doArticle 正文缓存', () => {
     expect(text).toBe('获取文章内容失败: HTTP 状态码 404')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('微信环境校验页(wappoc)返回明确提示且不重试', async () => {
+    const WAPPOC_HTML = '<html><body><p>当前环境异常,完成验证后即可继续访问。</p><script>window.wappoc_appmsgcaptcha=1</script></body></html>'
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: WAPPOC_HTML }))
+
+    const text = await doArticle(FAST_CONFIG, 'https://mp.weixin.qq.com/s?src=11&timestamp=1', undefined)
+
+    expect(text).toContain('环境验证')
+    // 环境校验重试无益:确定性失败只发一次请求。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('安全拦截页(secitptpage/verify.html 脚本形态,无旧文案)同样返回环境验证提示', async () => {
+    const VERIFY_HTML = '<html><head></head><body><div class="weui-msg"></div><script>var PAGE_MID=\'mmbizwap:secitptpage/verify.html\';</script><script src="https://captcha.gtimg.com/TCaptcha.js"></script></body></html>'
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: VERIFY_HTML }))
+
+    const text = await doArticle(FAST_CONFIG, 'https://mp.weixin.qq.com/s?src=11&timestamp=2', undefined)
+
+    expect(text).toContain('环境验证')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('签名失效的"参数错误"提示页返回重新搜索指引且不重试', async () => {
+    const PARAM_ERROR_HTML = '<html><body><div class="weui-msg__text-area"><div class="weui-msg__title warn">参数错误</div></div></body></html>'
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: PARAM_ERROR_HTML }))
+
+    const text = await doArticle(FAST_CONFIG, 'https://mp.weixin.qq.com/s?src=11&timestamp=3', undefined)
+
+    expect(text).toContain('签名无效或已过期')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('jitterDelay', () => {
@@ -502,5 +658,25 @@ describe('resolveConfig 下界钳制', () => {
 
   it('空覆盖得到完整默认配置', () => {
     expect(resolveConfig()).toEqual(DEFAULT_CONFIG)
+  })
+})
+
+describe('doSearch iweixin 结构自检', () => {
+  it('页面含结果卡但解析出 0 行时 console.warn 留线索,返回空结果不视为拦截', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // 卡片存在(命中 iweixin 卡片判定)但无标题锚,解析全部丢弃;必须保留 </article> 闭合。
+    const ORPHAN_CARD_HTML = '<article class="result-card"><div>无标题锚的孤立卡片</div></article>'
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ status: 302, location: IWEIXIN_URL, body: '' }))
+      .mockResolvedValueOnce(mockResponse({ url: IWEIXIN_URL, body: ORPHAN_CARD_HTML }))
+
+    const result = await doSearch(FAST_CONFIG, '测试关键词', 1)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(result.results).toEqual([])
+    expect(result.blocked).toBe(false)
+    expect(result.single_page).toBe(true)
+    warnSpy.mockRestore()
   })
 })

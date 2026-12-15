@@ -29,10 +29,11 @@ function registerSearchTools(server: McpServer, cfg: ResolvedConfig): void {
   server.registerTool(
     'weixin_search',
     {
-      description: '在搜狗微信搜索(weixin.sogou.com)中搜索微信公众号文章,返回单页结果。',
+      description:
+        '在搜狗微信搜索(weixin.sogou.com)中搜索微信公众号文章,返回单页结果。搜狗 2026-12 改版后单页约 50 条微信签名直链结果,即为全部结果。',
       inputSchema: {
         query: z.string().describe('搜索关键词'),
-        page: z.number().int().min(1).optional().describe('搜索结果页码,从 1 开始,默认 1'),
+        page: z.number().int().min(1).optional().describe('搜索结果页码,从 1 开始,默认 1。改版后搜狗忽略该参数,仅保留向后兼容'),
         resolve_urls: z
           .boolean()
           .optional()
@@ -49,7 +50,7 @@ function registerSearchTools(server: McpServer, cfg: ResolvedConfig): void {
     'weixin_search_all',
     {
       description:
-        '自动翻页搜索多页微信公众号文章并聚合结果,直到空页、命中反爬拦截或达到页数上限为止。',
+        '聚合微信公众号文章搜索结果,直到空页、命中反爬拦截或达到页数上限为止。搜狗改版后首页即全部结果,本工具会在首页后自动停止。',
       inputSchema: {
         query: z.string().describe('搜索关键词'),
         max_pages: z.number().int().min(1).optional().describe('最多翻页数,默认 10;不可超过服务端硬上限'),
@@ -72,9 +73,9 @@ function registerResolveTool(server: McpServer, cfg: ResolvedConfig): void {
     'resolve_weixin_links',
     {
       description:
-        '批量还原搜狗跳转链接为微信公众号文章真实链接;适合对 resolve_urls 为 false 的搜索结果按需补齐真实链接。',
+        '批量还原搜狗跳转链接为微信公众号文章真实链接;微信直链(mp.weixin.qq.com)输入原样透传。适合对 resolve_urls 为 false 的搜索结果按需补齐真实链接。',
       inputSchema: {
-        links: z.array(z.string()).describe(`搜狗跳转链接列表(相对或绝对),最多 ${MAX_RESOLVE_LINKS} 条`),
+        links: z.array(z.string()).describe(`搜狗跳转链接或微信直链列表(相对或绝对),最多 ${MAX_RESOLVE_LINKS} 条`),
       },
     },
     async ({ links }, extra) => {
@@ -90,7 +91,7 @@ function registerArticleTool(server: McpServer, cfg: ResolvedConfig): void {
     'get_weixin_article_content',
     {
       description:
-        '抓取微信公众号文章正文纯文本。失败时返回以"获取文章内容失败:"开头的说明,而非报错。',
+        '抓取微信公众号文章正文纯文本。失败时返回以"获取文章内容失败:"开头的说明,而非报错;直链签名过期或微信要求环境验证时同样返回说明文案,不做任何绕过。',
       inputSchema: {
         real_url: z.string().describe('微信公众号文章真实链接(https://mp.weixin.qq.com/...)'),
         referer: z.string().optional().describe('可选的 Referer 请求头'),
@@ -115,7 +116,7 @@ export function createMcpServer(config: Partial<ResolvedConfig> = {}): McpServer
     { name: 'dsh-wechat-mp-search', version: PACKAGE_VERSION },
     {
       instructions:
-        '微信公众号搜狗搜索工具:会话预热与跨页复用、请求限速抖动、命中反爬后按指数退避重建会话重试、文章正文缓存。请控制调用频率,仅用于学习研究。',
+        '微信公众号搜狗搜索工具:会话预热与跨页复用、请求限速抖动、命中反爬后按指数退避重建会话重试、文章正文缓存。搜狗 2026-12 改版后搜索结果为微信签名直链(数分钟内过期,请及时消费),单页即全部结果。请控制调用频率,仅用于学习研究。',
     },
   )
   registerSearchTools(server, cfg)

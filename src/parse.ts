@@ -81,6 +81,9 @@ export function isAntiSpider(body: string, finalUrl: string): boolean {
   if (/antispider/i.test(finalUrl)) return true
   if (/anti\.min\.css/i.test(body)) return true
   if (TITLE_ID_RE.test(body)) return false
+  if (IWEIXIN_CARD_RE.test(body)) return false
+  // 无任何正页特征且响应体为空:搜狗软拒绝形态(200 + 空体),按拦截退避重试。
+  if (body.trim() === '') return true
   return /seccode/i.test(body)
     || /请输入验证码|您的访问出错了|访问过于频繁/.test(body)
 }
@@ -91,6 +94,9 @@ const HREF_RE = /href\s*=\s*"([^"]*)"/i
 const TIME_SPAN_RE = /<span\b([^>]*)>([\s\S]*?)<\/span>/gi
 const CLASS_ATTR_RE = /class\s*=\s*"([^"]*)"/i
 const SNIPPET_P_RE = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi
+
+/** iweixin 新结构(result-card)正常页特征:一并作为反爬豁免与解析分发依据。 */
+export const IWEIXIN_CARD_RE = /<article\s+class="result-card"/i
 
 const TIME_CONVERT_RE = /timeConvert\('(\d+)'\)/
 
@@ -113,10 +119,29 @@ function normalizePublishTime(raw: string): string {
 }
 
 /**
- * 按「class 分词包含目标类名」收集节点:对 `tagRe` 的每个匹配取其属性段
- * 中的 class 属性,按空白分词后精确匹配类名(`\b` 正则会误配连字符类名
- * 中段,如 `foo-account-bar`)。匹配节点的位置与去标签、解码、修剪后的
- * 文本一并返回,供调用方按标题锚点区间配对。
+ * 去标签 + 实体解码 + 修剪:结果页节点文本提取的统一入口。
+ * @param raw - 标签内容原文(可缺省)。
+ * @returns 规整后的文本。
+ */
+function textOf(raw: string | undefined): string {
+  return decodeEntities(stripTags(raw ?? '')).trim()
+}
+
+/**
+ * 判定标签属性段中的 class 是否按空白分词包含目标类名
+ * (`\b` 正则会误配连字符类名中段,如 `foo-account-bar`)。
+ * @param attrs - 标签属性段原文。
+ * @param className - 目标 class 类名。
+ * @returns 是否包含该类名。
+ */
+function hasClass(attrs: string, className: string): boolean {
+  const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
+  return classAttr.split(/\s+/).filter(Boolean).includes(className)
+}
+
+/**
+ * 按「class 分词包含目标类名」({@link hasClass})收集节点,匹配节点的
+ * 位置与规整后的文本({@link textOf})一并返回,供调用方按标题锚点区间配对。
  * @param html - 页面 HTML。
  * @param tagRe - 带捕获组的全局标签正则:组 1 为属性段、组 2 为内容。
  * @param className - 目标 class 类名(按分词精确匹配)。
@@ -130,13 +155,8 @@ function collectByClass(
   const found: Array<{ index: number; value: string }> = []
   for (const match of html.matchAll(tagRe)) {
     const attrs = match[1] ?? ''
-    const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
-    const classes = classAttr.split(/\s+/).filter(Boolean)
-    if (!classes.includes(className)) continue
-    found.push({
-      index: match.index ?? 0,
-      value: decodeEntities(stripTags(match[2] ?? '')).trim(),
-    })
+    if (!hasClass(attrs, className)) continue
+    found.push({ index: match.index ?? 0, value: textOf(match[2]) })
   }
   return found
 }
@@ -162,15 +182,15 @@ export function extractSearchResults(html: string): RawSearchRow[] {
   const accounts: Array<{ index: number; value: string }> = []
   for (const match of html.matchAll(TITLE_ANCHOR_RE)) {
     const attrs = match[1] ?? ''
-    const text = decodeEntities(stripTags(match[2] ?? '')).trim()
     if (TITLE_ID_RE.test(attrs)) {
       const href = HREF_RE.exec(attrs)?.[1] ?? ''
-      titles.push({ index: match.index ?? 0, link: href, title: text })
+      titles.push({ index: match.index ?? 0, link: href, title: textOf(match[2]) })
       continue
     }
-    const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
-    if (!classAttr.split(/\s+/).filter(Boolean).includes('account')) continue
-    accounts.push({ index: match.index ?? 0, value: text })
+    // 公众号锚点与标题锚点同为 <a> 标签:非标题锚点按 class 二次分类,
+    // 文本只在命中分支提取,页面其余 <a>(导航/页脚等)零解析开销。
+    if (!hasClass(attrs, 'account')) continue
+    accounts.push({ index: match.index ?? 0, value: textOf(match[2]) })
   }
 
   const times = collectByClass(html, TIME_SPAN_RE, 's2')
@@ -192,9 +212,53 @@ export function extractSearchResults(html: string): RawSearchRow[] {
   })
 }
 
+/** iweixin 新结构单张结果卡的切分正则:卡片内无嵌套 article,非贪婪到首个闭合标签。 */
+const IWEIXIN_CARD_BODY_RE = /<article\s+class="result-card"[^>]*>[\s\S]*?<\/article>/gi
+/** 标题链接:含 `linkid":"title"`(HTML 实体编码)的 a 标签,属性段与文本分捕获。 */
+const IWEIXIN_TITLE_ANCHOR_RE = /<a\b([^>]*linkid&quot;:&quot;title&quot;[^>]*)>([\s\S]*?)<\/a>/i
+/** 摘要:summary 锚点之后的第一个 p 标签。 */
+const IWEIXIN_SUMMARY_RE = /linkid&quot;:&quot;summary&quot;[\s\S]*?<p\b[^>]*>([\s\S]*?)<\/p>/i
+/** 账号与明文日期:metainfo 锚点之后的两个连续 span。 */
+const IWEIXIN_METAINFO_RE = /linkid&quot;:&quot;metainfo&quot;[\s\S]*?<span\b[^>]*>([\s\S]*?)<\/span>\s*<span\b[^>]*>([\s\S]*?)<\/span>/i
+
+/**
+ * 从 iweixin 新结构(2026-12 搜狗整站改版,Next.js/RSC 页面)的搜索结果
+ * HTML 中解析标题/直链/账号/日期/摘要。每条结果是一张
+ * `<article class="result-card">` 卡片,标题/摘要/账号-日期/配图均为指向
+ * `mp.weixin.qq.com` 签名直链的 a 标签,以 `data-log` JSON 中的
+ * `linkid`(HTML 实体编码为 `linkid&quot;:&quot;title&quot;` 等)区分角色。
+ *
+ * 与旧结构不同:链接即微信真实直链(无搜狗跳转页),发布时间为页面明文
+ * (`YYYY-MM-DD`,无需 timeConvert 归一化);href 中的 `&` 为 `&amp;`
+ * 实体编码,必须解码,否则直链查询参数错乱。
+ * @param html - iweixin 结果页 HTML。
+ * @returns 解析出的行,链接已解码但保持搜狗原样(http 协议);无卡片时为空数组。
+ */
+export function extractIweixinResults(html: string): RawSearchRow[] {
+  const rows: RawSearchRow[] = []
+  for (const card of html.matchAll(IWEIXIN_CARD_BODY_RE)) {
+    const block = card[0]
+    const titleMatch = IWEIXIN_TITLE_ANCHOR_RE.exec(block)
+    // 无标题链接的卡片不构成搜索结果,整块丢弃。
+    if (!titleMatch) continue
+    const summaryMatch = IWEIXIN_SUMMARY_RE.exec(block)
+    const metaMatch = IWEIXIN_METAINFO_RE.exec(block)
+    rows.push({
+      title: textOf(titleMatch[2]),
+      // href 的 &amp; 等实体解码为真实字符,保证直链参数完整。
+      link: decodeEntities(HREF_RE.exec(titleMatch[1])?.[1] ?? ''),
+      publish_time: textOf(metaMatch?.[2]),
+      account: textOf(metaMatch?.[1]),
+      snippet: textOf(summaryMatch?.[1]),
+    })
+  }
+  return rows
+}
+
 /**
  * 将搜狗跳转链接绝对化:相对路径拼接 `https://weixin.sogou.com` 前缀;
- * 绝对链接仅当 host 恰为 `weixin.sogou.com` 时原样返回(含端口视为异域),
+ * 绝对链接仅当 host 恰为可信域(`weixin.sogou.com`,或 iweixin 新结构的
+ * 微信直链域 `mp.weixin.qq.com`)时原样返回(含端口视为异域),
  * 其余(含非法 URL)返回空串,由调用方丢弃整行——防止搜索页被注入后
  * 携会话 cookie 请求第三方域名。
  *
@@ -202,17 +266,42 @@ export function extractSearchResults(html: string): RawSearchRow[] {
  * 路径会拼出 `https://weixin.sogou.com.evil.com/x`(host 落在攻击者可控
  * 域下),只做字符串拼接会绕过上述防护。
  * @param link - 原始 href。
- * @returns 可信的搜狗域绝对 URL;不可信时为空串。
+ * @returns 可信的搜狗/微信域绝对 URL;不可信时为空串。
  */
 export function absolutizeLink(link: string): string {
   if (link === '') return ''
   const candidate = /^https?:\/\//i.test(link) ? link : `https://weixin.sogou.com${link}`
   try {
-    return new URL(candidate).host === 'weixin.sogou.com' ? candidate : ''
+    const { host } = new URL(candidate)
+    return host === 'weixin.sogou.com' || host === WEIXIN_ARTICLE_HOST ? candidate : ''
   } catch {
     // 非法 URL 落入空串分支,交由调用方丢弃。
     return ''
   }
+}
+
+/** 微信公众号文章直链的 host(`new URL` 的 `host` 含端口,带端口变体天然不匹配)。 */
+const WEIXIN_ARTICLE_HOST = 'mp.weixin.qq.com'
+
+/**
+ * 规范化微信公众号文章直链:host 精确匹配(`new URL` 解析出的 `host` 自动
+ * 小写且含端口——大小写变体放行,带端口变体与异域拒绝,与 {@link absolutizeLink}
+ * 同一判定);http 协议升级为 https——iweixin 新结构直链为 http 形态,微信侧
+ * 本会 301 到 https,入口统一升级免去一跳,并让正文缓存键跨协议统一。
+ * @param raw - 待规范化的 URL 字符串。
+ * @returns 规范化后的 https 直链;非微信文章直链或非法输入为 undefined。
+ */
+export function normalizeWeixinArticleUrl(raw: string): string | undefined {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return undefined
+  }
+  if (url.host !== WEIXIN_ARTICLE_HOST) return undefined
+  if (url.protocol === 'http:') url.protocol = 'https:'
+  if (url.protocol !== 'https:') return undefined
+  return url.toString()
 }
 
 const URL_FRAGMENT_MARKER = 'url += \''
@@ -243,6 +332,32 @@ export function extractRealUrl(html: string): string {
   // 旧版为裸域名路径(weixin.qq.com/s?...),需补 https://mp. 前缀。
   if (/^https?:\/\//i.test(full)) return full
   return `https://mp.${full}`
+}
+
+/** 微信环境校验/安全拦截页特征:`appmsgcaptcha` 文案,或 `secitptpage/verify.html` 跳转形态。 */
+const WEIXIN_VERIFY_PAGE_RE = /appmsgcaptcha|当前环境异常|secitptpage\/verify\.html/
+/** 签名直链失效页特征:weui 提示框架的「参数错误」标题。 */
+const WEIXIN_EXPIRED_SIGNATURE_RE = /weui-msg__title[^>]*>参数错误</
+
+/**
+ * 判定文章页 HTML 是否为微信环境校验/安全拦截页(appmsgcaptcha 文案形态,
+ * 或 secitptpage/verify.html + TCaptcha.js 脚本形态)。合规边界内不做任何
+ * 绕过,调用方应提示用户在浏览器中完成验证。
+ * @param body - 响应体原文。
+ * @returns 是否为环境校验/安全拦截页。
+ */
+export function isWeixinVerifyPage(body: string): boolean {
+  return WEIXIN_VERIFY_PAGE_RE.test(body)
+}
+
+/**
+ * 判定文章页 HTML 是否为签名直链失效页(weui「参数错误」提示页):
+ * 签名直链有时效,过期后需重新搜索获取新链接,重试无益。
+ * @param body - 响应体原文。
+ * @returns 是否为签名失效页。
+ */
+export function isExpiredSignaturePage(body: string): boolean {
+  return WEIXIN_EXPIRED_SIGNATURE_RE.test(body)
 }
 
 /** 正文提取时视为块级结束的闭合标签,均在其后插入换行。 */

@@ -3,19 +3,15 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMcpServer } from '../src/mcp-server.ts'
 import type { ResolvedConfig } from '../src/types.ts'
-import { fixture, mockResponse } from './helpers/mock-response.ts'
+import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
 const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 const SEARCH_PAGE_HTML = fixture('search-page.html')
 
-/** 压低各延迟参数,让走抖动限速路径的用例保持毫秒级耗时。 */
+/** 零延迟基线自 FAST_DELAYS 派生,新增延迟参数无需再逐 spec 同步。 */
 const FAST_CONFIG: Partial<ResolvedConfig> = {
   requestTimeoutMs: 5000,
-  linkDelayMs: 0,
-  linkDelayJitterMs: 0,
-  pageDelayMs: 0,
-  pageDelayJitterMs: 0,
-  retryDelayMs: 0,
+  ...FAST_DELAYS,
 }
 
 /** 用 InMemoryTransport 连接一个真实 client 与被测 server。 */

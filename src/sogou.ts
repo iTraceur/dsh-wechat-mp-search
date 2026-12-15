@@ -5,7 +5,7 @@
  */
 
 import { fetchOnce, jarToHeader, updateJar } from './http.js'
-import { absolutizeLink, extractArticleText, extractRealUrl, extractSearchResults, isAntiSpider } from './parse.js'
+import { absolutizeLink, extractArticleText, extractIweixinResults, extractRealUrl, extractSearchResults, IWEIXIN_CARD_RE, isAntiSpider, isExpiredSignaturePage, isWeixinVerifyPage, normalizeWeixinArticleUrl } from './parse.js'
 import type { LinksResolveResult, LinkResolveRow, RawSearchRow, ResolvedConfig, SearchPageResult, SearchRow } from './types.js'
 
 /**
@@ -213,7 +213,10 @@ async function warmUpSession(cfg: ResolvedConfig, jar: Map<string, string>, sign
       cookieHeader: jarToHeader(jar),
     })
     updateJar(jar, res.setCookies)
-    return res.status === 200 && !isAntiSpider(res.body, res.finalUrl)
+    // 预热 200 但空体不视为被拦:预热失败本就不阻断流程,是否真的被
+    // 风控锁定交给后续搜索请求的拦截形态判定(空体软拒绝在搜索路径
+    // 由 isAntiSpider 兜底重试)。
+    return res.status === 200 && (res.body.trim() === '' || !isAntiSpider(res.body, res.finalUrl))
   } catch (error) {
     if (signal?.aborted) throw error
     return true
@@ -428,37 +431,104 @@ export async function doSearch(
       continue
     }
 
-    const rows = extractSearchResults(res.body)
-    const results: SearchRow[] = []
-    // 行对象只在这一处组装,blocked 短路与正常路径共用。
-    const pushRow = (row: RawSearchRow, link: string, realUrl: string): void => {
-      results.push({
-        title: row.title, link, real_url: realUrl, publish_time: row.publish_time,
-        account: row.account, snippet: row.snippet, page: String(page),
-      })
-    }
-    for (const row of rows) {
-      const link = absolutizeLink(row.link)
-      // 非搜狗域的绝对链接视为不可信(防会话 cookie 外泄),整行丢弃。
-      if (link === '') continue
-      if (!resolveUrls) {
-        pushRow(row, link, '')
-        continue
+    // iweixin 新结构(2026-12 搜狗整站改版):结果卡直链即微信真实链接,
+    // 无需逐条解析跳转页;旧结构仍走 news-list + 跳转页还原路径。
+    if (IWEIXIN_CARD_RE.test(res.body)) {
+      const rows = extractIweixinResults(res.body)
+      // 结构自检:页面含结果卡但一行未解析出,大概率是搜狗微调了卡片内部
+      // 结构(标题锚点等形态变化),调用方只会看到空结果——留一条 stderr
+      // 线索供排查,不改变返回形状。
+      if (rows.length === 0) {
+        console.warn('[dsh-wechat-mp-search] 页面含 iweixin 结果卡但解析出 0 行:搜狗页面结构可能已调整,建议提 issue 反馈')
       }
-      await jitterDelay(cfg.linkDelayMs, cfg.linkDelayMs + cfg.linkDelayJitterMs, signal)
-      const resolved = await resolveRealUrlDetailed(cfg, link, jar, signal)
-      // 跳转阶段命中反爬说明会话已被污染:剩余链接不再逐条请求——
-      // 只会浪费限速时间并加重风控记录。已解析的行保留,未解析的行
-      // `real_url` 为空串,整体按 blocked 返回。
-      if (resolved.blocked) {
-        pushRow(row, link, '')
-        return blockedPageResult(cfg, results)
-      }
-      pushRow(row, link, resolved.url)
+      // 新结构下单页即全部结果:搜狗已忽略 page 参数,翻页只会得到相同
+      // 结果,以 single_page 带出终止信号,供聚合方提前停止翻页。
+      return { results: resolveIweixinRows(rows, page), blocked: false, single_page: true }
     }
+    const { results, blocked } = await resolveRows(cfg, extractSearchResults(res.body), jar, page, resolveUrls, signal)
+    if (blocked) return blockedPageResult(cfg, results)
     return { results, blocked: false }
   }
   return blockedPageResult(cfg)
+}
+
+/**
+ * 把原始解析行组装为输出行形状;输出行对象的唯一定义点,
+ * blocked 短路与正常路径共用。
+ * @param row - 原始解析行。
+ * @param page - 页码,写入 `page` 字段。
+ * @param link - 相对链接绝对化后的跳转/直链。
+ * @param realUrl - 还原出的真实链接(未还原时为空串)。
+ * @returns 输出结果行。
+ */
+function toSearchRow(row: RawSearchRow, page: number, link: string, realUrl: string): SearchRow {
+  return {
+    title: row.title, link, real_url: realUrl, publish_time: row.publish_time,
+    account: row.account, snippet: row.snippet, page: String(page),
+  }
+}
+
+/**
+ * 组装 iweixin 新结构的直链结果行:直链即真实链接,resolve_urls 在此为
+ * no-op,省去逐条请求与限速等待;非可信域的行与旧结构路径一致地丢弃。
+ * @param rows - {@link extractIweixinResults} 解析出的原始行。
+ * @param page - 页码,写入每行的 `page` 字段。
+ * @returns 组装完成的结果行。
+ */
+function resolveIweixinRows(rows: readonly RawSearchRow[], page: number): SearchRow[] {
+  const results: SearchRow[] = []
+  for (const row of rows) {
+    const link = absolutizeLink(row.link)
+    // 非可信域(搜狗/微信直链域)的绝对链接视为不可信(防会话 cookie
+    // 外泄),整行丢弃。
+    if (link === '') continue
+    results.push(toSearchRow(row, page, link, link))
+  }
+  return results
+}
+
+/**
+ * 解析旧结构单页搜索结果行并组装为输出形状:逐条还原跳转链接,
+ * 条间按 `linkDelayMs` 抖动限速;行对象经 {@link toSearchRow} 单点组装,
+ * blocked 短路与正常路径共用。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param rows - 页面解析出的原始行。
+ * @param jar - 当前会话 cookie jar(逐条解析时随解析更新)。
+ * @param page - 页码,写入每行的 `page` 字段。
+ * @param resolveUrls - 是否逐条还原真实链接;false 时 `real_url` 全为空串。
+ * @param signal - 可选的取消信号。
+ * @returns 组装完成的结果行;`blocked` 表示跳转阶段命中反爬(结果不完整)。
+ */
+async function resolveRows(
+  cfg: ResolvedConfig,
+  rows: readonly RawSearchRow[],
+  jar: Map<string, string>,
+  page: number,
+  resolveUrls: boolean,
+  signal: AbortSignal | undefined,
+): Promise<{ results: SearchRow[]; blocked: boolean }> {
+  const results: SearchRow[] = []
+  for (const row of rows) {
+    const link = absolutizeLink(row.link)
+    // 非可信域(搜狗/微信直链域)的绝对链接视为不可信(防会话 cookie
+    // 外泄),整行丢弃。
+    if (link === '') continue
+    if (!resolveUrls) {
+      results.push(toSearchRow(row, page, link, ''))
+      continue
+    }
+    await jitterDelay(cfg.linkDelayMs, cfg.linkDelayMs + cfg.linkDelayJitterMs, signal)
+    const resolved = await resolveRealUrlDetailed(cfg, link, jar, signal)
+    // 跳转阶段命中反爬说明会话已被污染:剩余链接不再逐条请求——
+    // 只会浪费限速时间并加重风控记录。已解析的行保留,未解析的行
+    // `real_url` 为空串,整体按 blocked 返回。
+    if (resolved.blocked) {
+      results.push(toSearchRow(row, page, link, ''))
+      return { results, blocked: true }
+    }
+    results.push(toSearchRow(row, page, link, resolved.url))
+  }
+  return { results, blocked: false }
 }
 
 /**
@@ -507,8 +577,12 @@ export async function doSearchAll(
       if (row.link !== '') seenLink.add(row.link)
       results.push(row)
     }
-    if (pageResult.blocked || pageResult.error !== undefined || pageResult.results.length === 0) {
-      // 仅 results 用聚合行覆盖,blocked/error/retry_after_seconds 原样透传。
+    if (
+      pageResult.blocked || pageResult.error !== undefined
+      || pageResult.results.length === 0 || pageResult.single_page
+    ) {
+      // 仅 results 用聚合行覆盖,blocked/error/retry_after_seconds/single_page
+      // 原样透传。
       return { ...pageResult, results }
     }
   }
@@ -547,6 +621,11 @@ export async function resolveLinks(
     const link = absolutizeLink(raw)
     if (link === '') {
       results.push({ link: raw, real_url: '' })
+      continue
+    }
+    // iweixin 新结构的微信直链本身即真实链接,原样透传,不发解析请求。
+    if (normalizeWeixinArticleUrl(link) !== undefined) {
+      results.push({ link, real_url: link })
       continue
     }
     const memoHit = memo.get(link)
@@ -618,9 +697,14 @@ export async function doArticle(
   referer: string | undefined,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (!realUrl || !realUrl.startsWith(ARTICLE_URL_PREFIX)) {
+  // 直链形态在此统一收口:大小写变体放行、带端口/异域/非法输入拒绝,
+  // http 协议升级为 https(iweixin 直链为 http 形态,微信侧本会 301,
+  // 提前升级免去一跳,正文缓存键随之跨协议统一)。
+  const normalized = normalizeWeixinArticleUrl(realUrl)
+  if (normalized === undefined) {
     return `${ARTICLE_FAILURE_PREFIX} 未拿到有效的微信公众号文章链接`
   }
+  realUrl = normalized
   const cached = cachedArticle(cfg, realUrl)
   if (cached !== undefined) return cached
 
@@ -646,6 +730,23 @@ export async function doArticle(
           text: `HTTP 状态码 ${res.status}`,
           retryable,
           retryAfterSeconds: res.retryAfterSeconds,
+        }
+      }
+      // 微信环境校验/安全拦截页:合规边界内不做任何绕过,明确提示用户
+      // 在浏览器中完成验证;重试无益,确定性失败。
+      if (isWeixinVerifyPage(res.body)) {
+        return {
+          ok: false,
+          text: '微信要求环境验证:该链接需在浏览器中打开并通过验证后才能访问',
+          retryable: false,
+        }
+      }
+      // 签名直链失效:签名有时效,过期后需重新搜索获取新链接;重试同样无益。
+      if (isExpiredSignaturePage(res.body)) {
+        return {
+          ok: false,
+          text: '文章链接签名无效或已过期:请重新搜索获取新的文章链接后再抓取正文',
+          retryable: false,
         }
       }
       const text = extractArticleText(res.body)

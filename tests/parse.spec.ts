@@ -3,9 +3,11 @@ import {
   absolutizeLink,
   decodeEntities,
   extractArticleText,
+  extractIweixinResults,
   extractRealUrl,
   extractSearchResults,
   isAntiSpider,
+  normalizeWeixinArticleUrl,
   stripTags,
 } from '../src/parse.ts'
 import { fixture, REAL_URL } from './helpers/mock-response.ts'
@@ -87,6 +89,16 @@ describe('isAntiSpider', () => {
   it('使用真实反爬 fixture 判定为拦截', () => {
     const html = fixture('search-page-antispider.html')
     expect(isAntiSpider(html, 'https://weixin.sogou.com/antispider/?from=weixin')).toBe(true)
+  })
+
+  it('空响应体(软拒绝)判定为拦截,触发退避重试', () => {
+    expect(isAntiSpider('', 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=x')).toBe(true)
+    expect(isAntiSpider('   \n  ', 'https://weixin.sogou.com/weixin')).toBe(true)
+  })
+
+  it('含 result-card 的 iweixin 新结构正常页豁免拦截判定,正文验证码文案只是业务内容', () => {
+    const html = '<article class="result-card">短信验证码收不到怎么办</article><div>请输入验证码获取全文</div>'
+    expect(isAntiSpider(html, 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=验证码')).toBe(false)
   })
 })
 
@@ -178,6 +190,46 @@ describe('extractSearchResults', () => {
   })
 })
 
+describe('extractIweixinResults', () => {
+  it('解析 iweixin 新结构 result-card 的全部字段', () => {
+    const rows = extractIweixinResults(fixture('iweixin-search-page.html'))
+
+    expect(rows).toHaveLength(3)
+    // 直链 href 的 &amp; 实体解码为 &,标题去 <em> 标签。
+    const link1 = 'http://mp.weixin.qq.com/s?src=11&timestamp=1797354359&ver=7150&signature=FAKE_SIG_CARD1&new=1'
+    expect(rows[0]).toEqual({
+      title: '测试公众号搜索改版适配指南',
+      link: link1,
+      publish_time: '2026-05-06',
+      account: '测试账号甲',
+      snippet: '搜狗微信搜索已整站改版为 RSC 页面,本文讲解公众号解析层的适配方案与迁移要点。 一起来了解吧!',
+    })
+    expect(rows[1]).toEqual({
+      title: '第二篇"引用"标题样例',
+      link: 'http://mp.weixin.qq.com/s?src=11&timestamp=1797354360&ver=7150&signature=FAKE_SIG_CARD2&new=1',
+      publish_time: '2026-05-05',
+      account: '测试账号乙',
+      snippet: '这是第二篇卡片的摘要文本,用于验证多卡片解析与字段归属区间。',
+    })
+  })
+
+  it('无摘要 linkid 的卡片 snippet 为空串(字段缺失容错)', () => {
+    const rows = extractIweixinResults(fixture('iweixin-search-page.html'))
+    expect(rows[2]).toEqual({
+      title: '第三篇无摘要卡片',
+      link: 'http://mp.weixin.qq.com/s?src=11&timestamp=1797354361&ver=7150&signature=FAKE_SIG_CARD3&new=1',
+      publish_time: '2026-05-04',
+      account: '测试账号丙',
+      snippet: '',
+    })
+  })
+
+  it('无 result-card 时返回空数组', () => {
+    expect(extractIweixinResults('<div>旧结构页面</div>')).toEqual([])
+    expect(extractIweixinResults('')).toEqual([])
+  })
+})
+
 describe('absolutizeLink', () => {
   it('http(s) 开头的链接原样返回', () => {
     expect(absolutizeLink('https://weixin.sogou.com/link?url=x')).toBe('https://weixin.sogou.com/link?url=x')
@@ -209,6 +261,18 @@ describe('absolutizeLink', () => {
 
   it('无 http(s) 协议头且拼接后端口非法的链接返回空串', () => {
     expect(absolutizeLink('javascript:alert(1)')).toBe('')
+  })
+
+  it('iweixin 新结构的微信直链(mp.weixin.qq.com)原样放行', () => {
+    expect(absolutizeLink('http://mp.weixin.qq.com/s?src=11&timestamp=1&signature=abc&new=1'))
+      .toBe('http://mp.weixin.qq.com/s?src=11&timestamp=1&signature=abc&new=1')
+    expect(absolutizeLink('https://mp.weixin.qq.com/s?biz=MzA1')).toBe('https://mp.weixin.qq.com/s?biz=MzA1')
+  })
+
+  it('伪微信域与带端口的微信域返回空串(host 精确匹配,防会话外泄)', () => {
+    expect(absolutizeLink('https://mp.weixin.qq.com.evil.com/s?x=1')).toBe('')
+    expect(absolutizeLink('https://evil.com?host=mp.weixin.qq.com')).toBe('')
+    expect(absolutizeLink('https://mp.weixin.qq.com:8080/s')).toBe('')
   })
 })
 
@@ -277,5 +341,28 @@ describe('extractArticleText', () => {
       + '<div class="rich_media_tool">工具栏</div>'
       + '<div id="js_tags">标签</div>'
     expect(extractArticleText(html)).toBe('正文内容')
+  })
+})
+
+describe('normalizeWeixinArticleUrl', () => {
+  it('http 直链升级为 https,query 原样保留', () => {
+    expect(normalizeWeixinArticleUrl('http://mp.weixin.qq.com/s?src=11&timestamp=1&signature=SIG'))
+      .toBe('https://mp.weixin.qq.com/s?src=11&timestamp=1&signature=SIG')
+  })
+
+  it('大小写变体 host 放行并统一为小写 https(host 判定走 URL 解析,自动小写)', () => {
+    expect(normalizeWeixinArticleUrl('HTTP://MP.WEIXIN.QQ.COM/s?x=1'))
+      .toBe('https://mp.weixin.qq.com/s?x=1')
+    expect(normalizeWeixinArticleUrl('https://MP.WEIXIN.QQ.COM/s?x=1'))
+      .toBe('https://mp.weixin.qq.com/s?x=1')
+  })
+
+  it('异域/伪装域/带端口/非 http(s) 协议/非法输入均拒绝', () => {
+    expect(normalizeWeixinArticleUrl('https://weixin.sogou.com/link?url=1')).toBeUndefined()
+    expect(normalizeWeixinArticleUrl('https://mp.weixin.qq.com.evil.com/s?x=1')).toBeUndefined()
+    expect(normalizeWeixinArticleUrl('https://mp.weixin.qq.com:8080/s?x=1')).toBeUndefined()
+    expect(normalizeWeixinArticleUrl('ftp://mp.weixin.qq.com/s?x=1')).toBeUndefined()
+    expect(normalizeWeixinArticleUrl('')).toBeUndefined()
+    expect(normalizeWeixinArticleUrl('不是 URL')).toBeUndefined()
   })
 })

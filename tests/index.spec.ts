@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, Config } from '../src/index.ts'
-import { fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
+import { FAST_DELAYS, fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
 
 /**
  * 构造一个只满足 `apply()` 实际用到的接口子集的假 Context。
@@ -13,15 +13,6 @@ function createFakeContext(): { ctx: Context; register: ReturnType<typeof vi.fn>
   const register = vi.fn((_definition: ToolDefinition) => () => {})
   const ctx = { tools: { register } } as unknown as Context
   return { ctx, register }
-}
-
-/** 压平各延迟参数,让走抖动限速路径的用例保持毫秒级耗时。 */
-const FAST_DELAYS = {
-  pageDelayMs: 0,
-  pageDelayJitterMs: 0,
-  linkDelayMs: 0,
-  linkDelayJitterMs: 0,
-  retryDelayMs: 0,
 }
 
 /**

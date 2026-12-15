@@ -166,7 +166,7 @@ async function fetchFollowingRedirects(
   for (let hop = 0; ; hop++) {
     const headers: Record<string, string> = { ...opts.headers }
     // 空 jar 会产生空串 Cookie 头;发送空 Cookie 头本身也是反爬特征,跳过。
-    if (opts.cookieHeader !== undefined && opts.cookieHeader !== '' && isCookieHost(current)) {
+    if (opts.cookieHeader && isCookieHost(current)) {
       headers.Cookie = opts.cookieHeader
     }
 
