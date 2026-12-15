@@ -1,7 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMcpServer } from '../src/mcp-server.ts'
+import { configFromEnv, createMcpServer, loadConfigFile, parseConfigArg } from '../src/mcp-server.ts'
 import type { ResolvedConfig } from '../src/types.ts'
 import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
@@ -124,5 +127,78 @@ describe('createMcpServer', () => {
 
     expect(res.isError).toBe(true)
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('MCP 入口配置', () => {
+  let cfgDir: string
+
+  beforeEach(() => {
+    cfgDir = mkdtempSync(join(tmpdir(), 'dsh-mcp-cfg-'))
+  })
+
+  afterEach(() => {
+    rmSync(cfgDir, { recursive: true, force: true })
+  })
+
+  /** 在临时目录写一份配置文件,返回其路径。 */
+  function writeTmpConfig(content: string): string {
+    const path = join(cfgDir, 'config.json')
+    writeFileSync(path, content, 'utf8')
+    return path
+  }
+
+  it('configFromEnv 未设置变量时不产生覆盖', () => {
+    expect(configFromEnv({})).toEqual({})
+  })
+
+  it('configFromEnv 驼峰字段映射 WECHAT_MP_SEARCH_* 变量', () => {
+    const overrides = configFromEnv({
+      WECHAT_MP_SEARCH_PAGE_DELAY_MS: '1500',
+      WECHAT_MP_SEARCH_MAX_PAGES: '50',
+      WECHAT_MP_SEARCH_USER_AGENT: 'Mozilla/5.0 TestAgent',
+    })
+
+    expect(overrides).toEqual({ pageDelayMs: 1500, maxPages: 50, userAgent: 'Mozilla/5.0 TestAgent' })
+  })
+
+  it('configFromEnv 空串视为未设置', () => {
+    expect(configFromEnv({ WECHAT_MP_SEARCH_PAGE_DELAY_MS: '', WECHAT_MP_SEARCH_USER_AGENT: '' })).toEqual({})
+  })
+
+  it('configFromEnv 非数值字符串产出 NaN,由 resolveConfig 钳制回退默认', () => {
+    expect(configFromEnv({ WECHAT_MP_SEARCH_MAX_PAGES: 'abc' })).toEqual({ maxPages: Number.NaN })
+  })
+
+  it('parseConfigArg 支持 --config path 与 --config=path', () => {
+    expect(parseConfigArg(['--config', '/tmp/a.json'])).toBe('/tmp/a.json')
+    expect(parseConfigArg(['--config=/tmp/b.json'])).toBe('/tmp/b.json')
+    expect(parseConfigArg([])).toBeUndefined()
+  })
+
+  it('parseConfigArg 缺少路径值时抛错', () => {
+    expect(() => parseConfigArg(['--config'])).toThrow('--config 需要一个 JSON 配置文件路径')
+  })
+
+  it('loadConfigFile 缺省字段经 Config 校验填默认值', () => {
+    const path = writeTmpConfig(JSON.stringify({ requestTimeoutMs: 20000 }))
+
+    expect(loadConfigFile(path)).toMatchObject({ requestTimeoutMs: 20000, maxPages: 30 })
+  })
+
+  it('loadConfigFile 文件不存在时报错带路径', () => {
+    expect(() => loadConfigFile(join(cfgDir, 'missing.json'))).toThrow('无法读取配置文件')
+  })
+
+  it('loadConfigFile 非法 JSON 报语法错误', () => {
+    const path = writeTmpConfig('{oops')
+
+    expect(() => loadConfigFile(path)).toThrow('不是合法 JSON')
+  })
+
+  it('loadConfigFile schema 校验失败时报校验错误', () => {
+    const path = writeTmpConfig(JSON.stringify({ requestTimeoutMs: 0 }))
+
+    expect(() => loadConfigFile(path)).toThrow('校验失败')
   })
 })

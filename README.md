@@ -142,7 +142,47 @@ npm install -g dsh-wechat-mp-search
 # 客户端配置: { "command": "dsh-wechat-mp-search" }
 ```
 
-MCP 入口零配置运行，各反爬参数使用上文默认值；需要自定义时可在 dsh 形态下通过插件 `config` 调整。
+MCP 入口默认零配置运行，各反爬参数使用上文默认值；需要自定义时有两种方式（优先级从低到高）：
+
+**方式一：`--config` 指向 JSON 配置文件**——字段与 dsh 插件 `config` 完全同构，一份文件可被多个 MCP 客户端共享：
+
+```jsonc
+// 客户端配置(args 是各 MCP 客户端 server 配置的标准字段)
+{
+  "mcpServers": {
+    "wechat-mp-search": {
+      "command": "npx",
+      "args": ["-y", "dsh-wechat-mp-search", "--config", "/path/to/wechat-mp.json"]
+    }
+  }
+}
+```
+
+```jsonc
+// /path/to/wechat-mp.json — 与 dsh 插件 config 同构,缺省字段取默认值
+{
+  "userAgent": "Mozilla/5.0 ...",
+  "requestTimeoutMs": 20000
+}
+```
+
+**方式二：`WECHAT_MP_SEARCH_*` 环境变量**——适合容器/CI 注入(客户端 server 配置的 `env` 字段)，优先级高于配置文件；字段名为驼峰转大写下划线：
+
+| 环境变量 | 对应配置 | 默认值 |
+|---|---|---|
+| `WECHAT_MP_SEARCH_REQUEST_TIMEOUT_MS` | `requestTimeoutMs` | 15000 |
+| `WECHAT_MP_SEARCH_MAX_OUTPUT_BYTES` | `maxOutputBytes` | 8000000 |
+| `WECHAT_MP_SEARCH_LINK_DELAY_MS` | `linkDelayMs` | 200 |
+| `WECHAT_MP_SEARCH_LINK_DELAY_JITTER_MS` | `linkDelayJitterMs` | 400 |
+| `WECHAT_MP_SEARCH_PAGE_DELAY_MS` | `pageDelayMs` | 1000 |
+| `WECHAT_MP_SEARCH_PAGE_DELAY_JITTER_MS` | `pageDelayJitterMs` | 1000 |
+| `WECHAT_MP_SEARCH_RETRY_DELAY_MS` | `retryDelayMs` | 2500 |
+| `WECHAT_MP_SEARCH_MAX_SEARCH_ATTEMPTS` | `maxSearchAttempts` | 3 |
+| `WECHAT_MP_SEARCH_USER_AGENT` | `userAgent` | 内置默认 UA |
+| `WECHAT_MP_SEARCH_ARTICLE_CACHE_CAPACITY` | `articleCacheCapacity` | 32 |
+| `WECHAT_MP_SEARCH_MAX_PAGES` | `maxPages` | 30 |
+
+非法数值回退对应默认值；配置文件不可读、JSON 语法错误或校验失败时进程以非零码退出，原因输出到 stderr（stdio MCP server 的 stdout 是协议通道，日志一律走 stderr）。
 
 ## 开发
 
