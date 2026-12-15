@@ -1,5 +1,5 @@
-# 标签驱动的 npm 自动发布:push v* tag → 测试通过后 npm publish(带 provenance 溯源)。
-# 前置:仓库 Settings → Secrets → Actions 配置 NPM_TOKEN(granular token,Packages 读写)。
+# 标签驱动的 npm 自动发布:push v* tag → 验证 → 发布 → 创建 GitHub Release。
+# 认证:仓库 Settings → Secrets → Actions 配置 NPM_TOKEN(granular token,Packages 读写)。
 name: Release
 
 on:
@@ -7,29 +7,106 @@ on:
     tags:
       - 'v*'
 
-jobs:
-  publish:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm publish --provenance 生成溯源声明所需
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+permissions:
+  contents: read
 
-      - name: Setup Node
-        uses: actions/setup-node@v7
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 22 # 满足 engines: ^22.19.0 || >=24.0.0 的最低支持线
-          registry-url: https://registry.npmjs.org/
+          cache: npm
+
+      # 质量门:tag 必须与 package.json / package-lock.json 的版本一致
+      - name: Check tag matches package version
+        run: |
+          pkg=$(node -p 'JSON.parse(require("fs").readFileSync("package.json","utf8")).version')
+          lock=$(node -p 'JSON.parse(require("fs").readFileSync("package-lock.json","utf8")).version')
+          tag="${GITHUB_REF_NAME#v}"
+          [[ "$tag" == "$pkg" && "$pkg" == "$lock" ]] || { echo "tag v$tag != package.json $pkg != package-lock.json $lock"; exit 1; }
 
       - name: Install dependencies
         run: npm ci # 同时触发 prepare 脚本完成构建
 
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Test
         run: npm test # 质量门:测试不过则不发布
 
-      - name: Publish
-        run: npm publish --provenance --access public # npm 要求新包生成 provenance 时显式声明 public
+      # 打包一次,后续全部使用这份验证过的 tarball,保证"发布物 = 测试物"
+      - name: Pack
+        run: |
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts
+          npm publish ./artifacts/*.tgz --dry-run --ignore-scripts --access public
+
+      - name: Keep the verified release tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # 创建 GitHub Release 所需
+      id-token: write # npm publish --provenance 生成溯源声明所需
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # release-notes.mjs 需要 tag 历史与完整提交范围,浅克隆会生成空说明
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: artifacts
+
+      - name: Publish the verified tarball
+        run: |
+          packages=(./artifacts/*.tgz)
+          [[ ${#packages[@]} -eq 1 && -f "${packages[0]}" ]] || { echo "expected exactly one tarball"; exit 1; }
+          # 预发布版本(如 v0.2.0-rc.1)走 next 标签,不污染 latest
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            npm publish "${packages[0]}" --provenance --access public --tag next
+          else
+            npm publish "${packages[0]}" --provenance --access public
+          fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Generate release notes
+        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME" release-notes.md
+
+      - name: Create GitHub Release with the tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packages=(./artifacts/*.tgz)
+          args=()
+          [[ "$GITHUB_REF_NAME" != *-* ]] || args+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "${packages[0]}" \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md "${args[@]}"

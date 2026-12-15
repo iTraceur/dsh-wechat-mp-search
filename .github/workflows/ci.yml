@@ -1,0 +1,53 @@
+# CI:push 到 main 或提交 PR 时,安装 → 类型检查 → 测试 → 打包冒烟。
+# 单 OS 即可:纯 JS,无平台特定二进制(对比 dsh-voice-to-text 为 sherpa-onnx/ffmpeg 需要三平台矩阵)。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Node 22 / ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22 # 满足 engines: ^22.19.0 || >=24.0.0 的最低支持线
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci # 同时触发 prepare 脚本完成构建
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      # 打包冒烟:确认 files 白名单完整,tarball 在没有 devDependencies 的环境里可安装,
+      # 且安装出的 CLI 入口能真实启动。单测覆盖不了"装出来的包能不能跑"
+      # (参见 v0.2.0 的 .bin symlink 入口修复:单测全绿但安装后入口静默不启动)。
+      - name: Pack smoke
+        run: |
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts
+          npm publish ./artifacts/*.tgz --dry-run --ignore-scripts --access public
+          smoke=$(mktemp -d)
+          npm install ./artifacts/*.tgz --prefix "$smoke" >/dev/null
+          node "$smoke/node_modules/dsh-wechat-mp-search/lib/mcp-server.js" --help 2>&1 | grep -q '用法'
+          echo "pack smoke OK: tarball 安装后入口可启动"
