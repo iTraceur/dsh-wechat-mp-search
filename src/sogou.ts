@@ -1,19 +1,22 @@
 /**
  * 搜狗微信搜索业务逻辑:会话级 cookie jar、请求间限速抖动、
- * 反爬命中后重建会话重试、真实链接还原与正文抓取。
+ * 反爬命中后按指数退避重建会话重试、真实链接还原与正文抓取。
  * @module dsh-wechat-mp-search/sogou
  */
 
 import { fetchOnce, jarToHeader, updateJar } from './http.js'
 import { absolutizeLink, extractArticleText, extractRealUrl, extractSearchResults, isAntiSpider } from './parse.js'
-import type { ResolvedConfig, SearchPageResult, SearchRow } from './types.js'
+import type { LinksResolveResult, LinkResolveRow, RawSearchRow, ResolvedConfig, SearchPageResult, SearchRow } from './types.js'
 
-/** 与原 Python MCP 保持一致的浏览器 User-Agent。 */
-export const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0'
+/**
+ * 默认浏览器 User-Agent(可经 `Config.userAgent` 覆盖)。
+ * 现代浏览器更新频繁,过期 UA 本身就是反爬特征,故保持可配置。
+ */
+export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0'
 
 const SEARCH_URL = 'https://weixin.sogou.com/weixin'
+const HOME_URL = 'https://weixin.sogou.com/'
 const ARTICLE_URL_PREFIX = 'https://mp.weixin.qq.com/'
-const MAX_SEARCH_ATTEMPTS = 2
 
 /**
  * 视为“被反爬拦截”的 HTTP 状态码:拒绝访问(403)、限流(429)、服务不可用(503)。
@@ -28,6 +31,34 @@ export const DEFAULT_PAGE = 1
 /** `weixin_search_all` 的 `max_pages` 参数默认值(小于 `ResolvedConfig.maxPages` 硬上限)。 */
 export const DEFAULT_MAX_PAGES = 10
 
+/** 通用 HTML 请求头里稳定的 Accept / Accept-Language 组合(Accept 对齐 Chrome 实际值)。 */
+const HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7'
+const HTML_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9,en;q=0.8'
+
+/**
+ * Chrome 导航请求的 Fetch Metadata 头(Sec-Fetch-*)。
+ * 这些头浏览器必带、缺失即非浏览器特征,是反爬最常用的指纹之一;
+ * 搜索/预热/链接解析均为搜狗站内导航,`Sec-Fetch-Site` 恒为 same-origin。
+ */
+const NAVIGATE_FETCH_METADATA_HEADERS: Readonly<Record<string, string>> = {
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'same-origin',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+}
+
+/**
+ * 默认 UA(Chrome/Edge 142)对应的客户端提示头(sec-ch-ua)。
+ * `Config.userAgent` 被覆盖时仍以此为基础值——版本轻微不匹配
+ * 仍远好于整体缺失这些头。
+ */
+const CLIENT_HINT_HEADERS: Readonly<Record<string, string>> = {
+  'sec-ch-ua': '"Chromium";v="142", "Microsoft Edge";v="142", "Not?A_Brand";v="24"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+}
+
 /** 与 dsh 插件 `Config` 默认值一致的完整默认配置。 */
 export const DEFAULT_CONFIG: ResolvedConfig = {
   requestTimeoutMs: 15_000,
@@ -37,6 +68,9 @@ export const DEFAULT_CONFIG: ResolvedConfig = {
   pageDelayMs: 1000,
   pageDelayJitterMs: 1000,
   retryDelayMs: 2500,
+  maxSearchAttempts: 3,
+  userAgent: DEFAULT_USER_AGENT,
+  articleCacheCapacity: 32,
   maxPages: 30,
 }
 
@@ -68,6 +102,12 @@ export function resolveConfig(overrides: Partial<ResolvedConfig> = {}): Resolved
     pageDelayMs: withFloor(overrides.pageDelayMs, 0, DEFAULT_CONFIG.pageDelayMs),
     pageDelayJitterMs: withFloor(overrides.pageDelayJitterMs, 0, DEFAULT_CONFIG.pageDelayJitterMs),
     retryDelayMs: withFloor(overrides.retryDelayMs, 0, DEFAULT_CONFIG.retryDelayMs),
+    maxSearchAttempts: withFloor(overrides.maxSearchAttempts, 1, DEFAULT_CONFIG.maxSearchAttempts),
+    userAgent:
+      typeof overrides.userAgent === 'string' && overrides.userAgent.trim() !== ''
+        ? overrides.userAgent
+        : DEFAULT_CONFIG.userAgent,
+    articleCacheCapacity: withFloor(overrides.articleCacheCapacity, 0, DEFAULT_CONFIG.articleCacheCapacity),
     maxPages: withFloor(overrides.maxPages, 0, DEFAULT_CONFIG.maxPages),
   }
 }
@@ -117,75 +157,232 @@ export async function jitterDelay(minMs: number, maxMs: number, signal?: AbortSi
   })
 }
 
-function searchHeaders(query: string): Record<string, string> {
-  return {
-    'User-Agent': USER_AGENT,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    Referer: `https://weixin.sogou.com/weixin?query=${encodeURIComponent(query)}`,
-  }
-}
-
-/** 跳转链接解析与文章正文抓取共用的请求头:固定 User-Agent,可变 Referer。 */
-function articleHeaders(referer: string): Record<string, string> {
-  return { 'User-Agent': USER_AGENT, Referer: referer }
+/**
+ * 搜狗搜索请求头:可配置 User-Agent + 客户端提示 + Fetch Metadata,
+ * 补齐现代浏览器导航请求的完整指纹;Referer 模拟真实翻页来源
+ * (第 1 页来自首页,后续页来自上一页搜索结果)。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param query - 搜索关键词(用于构造翻页 Referer)。
+ * @param page - 当前页码。
+ * @returns 请求头表。
+ */
+function searchHeaders(cfg: ResolvedConfig, query: string, page: number): Record<string, string> {
+  const referer = page <= 1
+    ? HOME_URL
+    : `https://weixin.sogou.com/weixin?type=2&s_from=input&query=${encodeURIComponent(query)}&ie=utf8&page=${page - 1}`
+  return browserHeaders(cfg, referer)
 }
 
 /**
- * 还原一个搜狗跳转链接对应的微信公众号真实链接。
- * 复用调用方传入的会话 cookie jar;网络异常返回空串不向上抛出,
- * 外部取消信号触发时向上抛出 AbortError 交由框架按取消处理。
+ * 全套搜狗请求共用的浏览器指纹头:可配置 User-Agent + 客户端提示 +
+ * Fetch Metadata + Accept 系,可选附加 Referer(首页预热不带)。
+ * 各请求共用同一套指纹,避免不同请求间指纹漂移。
  * @param cfg - 已解析默认值的插件配置。
- * @param link - 已绝对化的搜狗跳转链接。
- * @param jar - 当前搜索会话的 cookie jar(会被更新)。
- * @param signal - 可选的取消信号。
- * @returns 还原后的真实链接,失败为空串。
+ * @param referer - Referer 请求头;缺省时不发送该头。
+ * @returns 请求头表。
  */
-export async function resolveRealUrl(
-  cfg: ResolvedConfig,
-  link: string,
-  jar: Map<string, string>,
-  signal?: AbortSignal,
-): Promise<string> {
+function browserHeaders(cfg: ResolvedConfig, referer?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': cfg.userAgent,
+    ...CLIENT_HINT_HEADERS,
+    Accept: HTML_ACCEPT,
+    'Accept-Language': HTML_ACCEPT_LANGUAGE,
+    ...NAVIGATE_FETCH_METADATA_HEADERS,
+  }
+  if (referer !== undefined) headers.Referer = referer
+  return headers
+}
+
+/**
+ * 会话预热:搜索前先访问搜狗首页取得 SNUID/SUV 等会话 cookie。
+ * 冷会话(无任何 cookie)直接打搜索接口,是风控把会话识别为机器人的
+ * 常见诱因;预热自身的传输失败不阻断搜索(由搜索请求按错误路径处理)。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param jar - 即将用于搜索的 cookie jar(会被更新)。
+ * @param signal - 可选的取消信号。
+ * @returns 预热页是否通过反爬检查;首页即被拦截时为 false,
+ *   调用方应视为会话已被风控盯上,直接进入退避重试。
+ */
+async function warmUpSession(cfg: ResolvedConfig, jar: Map<string, string>, signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await fetchOnce(link, {
-      headers: articleHeaders('https://weixin.sogou.com/'),
+    const res = await fetchOnce(HOME_URL, {
+      headers: browserHeaders(cfg),
       timeoutMs: cfg.requestTimeoutMs,
       maxBodyBytes: cfg.maxOutputBytes,
       signal,
       cookieHeader: jarToHeader(jar),
     })
     updateJar(jar, res.setCookies)
-    if (res.status !== 200) return ''
-    return extractRealUrl(res.body)
+    return res.status === 200 && !isAntiSpider(res.body, res.finalUrl)
   } catch (error) {
     if (signal?.aborted) throw error
-    return ''
+    return true
+  }
+}
+
+/** 退避等待在指数基数之上追加的固定抖动余量(毫秒),与 doSearch 重试路径一致。 */
+const BACKOFF_JITTER_MS = 1000
+
+/**
+ * 第 `attempt` 次尝试失败后的退避基数(毫秒):按 2^(attempt-1) 指数增长。
+ * 退避策略的唯一定义点——重试前的实际等待与建议等待秒数的估算
+ * 均由它派生,避免两套算法失同步。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param attempt - 刚失败的尝试序号(1 起)。
+ * @returns 退避基数毫秒数。
+ */
+function backoffBaseMs(cfg: ResolvedConfig, attempt: number): number {
+  return cfg.retryDelayMs * 2 ** (attempt - 1)
+}
+
+/**
+ * 第 `attempt` 次尝试失败且尚未用尽重试次数时的统一退避等待:
+ * 指数基数抖动后重建会话再试。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param attempt - 刚失败的尝试序号(1 起)。
+ * @param signal - 可选的取消信号。
+ * @returns 是否还会重试;false 表示次数已用尽,调用方应返回失败结果。
+ */
+async function backoffBeforeRetry(cfg: ResolvedConfig, attempt: number, signal?: AbortSignal): Promise<boolean> {
+  if (attempt >= cfg.maxSearchAttempts) return false
+  const backoffMs = backoffBaseMs(cfg, attempt)
+  await jitterDelay(backoffMs, backoffMs + BACKOFF_JITTER_MS, signal)
+  return true
+}
+
+/**
+ * 估算"用尽全部重试次数"的总退避时长(秒):求和对象与 doSearch 重试路径
+ * 实际执行的等待序列同源,估算不会与真实行为失同步。
+ * @param cfg - 已解析默认值的插件配置。
+ * @returns 建议等待秒数。
+ */
+function estimateRetryAfterSeconds(cfg: ResolvedConfig): number {
+  let totalMs = 0
+  for (let attempt = 1; attempt < cfg.maxSearchAttempts; attempt++) {
+    totalMs += backoffBaseMs(cfg, attempt) + BACKOFF_JITTER_MS
+  }
+  return Math.ceil(totalMs / 1000)
+}
+
+/**
+ * 构造 `blocked` 页结果,并按当前重试策略给出建议等待秒数,
+ * 供调用方(尤其是 Agent)安排重试节奏。服务端明确给出 Retry-After 时
+ * 优先采信,否则按完整退避序列估算;两者均保底 30 秒——
+ * 风控锁定通常以分钟计,过短的建议只会招致反复撞墙。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param results - 已成功解析的行(如有)。
+ * @param serverRetryAfterSeconds - 服务端 Retry-After 头解析出的秒数(可能缺省)。
+ * @returns 带建议等待秒数的 blocked 结果。
+ */
+function blockedPageResult(
+  cfg: ResolvedConfig,
+  results: SearchRow[] = [],
+  serverRetryAfterSeconds?: number,
+): SearchPageResult {
+  const hintSeconds = serverRetryAfterSeconds ?? estimateRetryAfterSeconds(cfg)
+  return {
+    results,
+    blocked: true,
+    retry_after_seconds: Math.max(30, hintSeconds),
   }
 }
 
 /**
- * 执行一次单页搜狗微信搜索,含四项反爬增强中的三项:
- * 会话 cookie jar(同一 attempt 内的搜索请求与链接解析请求共享)、
- * 链接解析之间的限速抖动、命中反爬后重建全新会话重试一次。
+ * 解析跳转链接的完整结果:真实链接 + 是否命中反爬。
+ */
+interface ResolveOutcome {
+  /** 还原后的真实链接,失败为空串。 */
+  url: string
+  /** 跳转请求是否命中反爬拦截页。 */
+  blocked: boolean
+}
+
+/**
+ * 还原一个搜狗跳转链接对应的微信公众号真实链接(完整形态)。
+ * 复用调用方传入的会话 cookie jar;网络异常按“未还原 + 未拦截”返回,
+ * 反爬命中或 403/429/503 时通过 `blocked` 显式带出;搜狗直接 302 到
+ * 微信文章页时直接采信最终 URL。外部取消信号触发时向上抛出 AbortError
+ * 交由框架按取消处理。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param link - 已绝对化的搜狗跳转链接。
+ * @param jar - 当前搜索会话的 cookie jar(会被更新)。
+ * @param signal - 可选的取消信号。
+ * @returns 还原结果(链接 + 拦截标记)。
+ */
+export async function resolveRealUrlDetailed(
+  cfg: ResolvedConfig,
+  link: string,
+  jar: Map<string, string>,
+  signal?: AbortSignal,
+): Promise<ResolveOutcome> {
+  try {
+    const res = await fetchOnce(link, {
+      headers: browserHeaders(cfg, 'https://weixin.sogou.com/'),
+      timeoutMs: cfg.requestTimeoutMs,
+      maxBodyBytes: cfg.maxOutputBytes,
+      signal,
+      cookieHeader: jarToHeader(jar),
+    })
+    updateJar(jar, res.setCookies)
+    // 搜狗新版会把部分跳转链接直接 302 到微信文章页:最终 URL 已是真实
+    // 链接,无需再从 body 提取,直接采信。
+    if (res.finalUrl.startsWith(ARTICLE_URL_PREFIX)) return { url: res.finalUrl, blocked: false }
+    if (res.status !== 200) {
+      // 403/429/503 与反爬页同样说明会话已被风控盯上:剩余链接继续逐条
+      // 请求只会浪费限速时间并加重风控记录,由调用方短路整页。
+      return { url: '', blocked: BLOCKING_STATUSES.has(res.status) }
+    }
+    if (isAntiSpider(res.body, res.finalUrl)) return { url: '', blocked: true }
+    // body 内嵌地址只信任微信文章域,异常片段不得把不可信 URL 带给调用方。
+    const realUrl = extractRealUrl(res.body)
+    return { url: realUrl.startsWith(ARTICLE_URL_PREFIX) ? realUrl : '', blocked: false }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return { url: '', blocked: false }
+  }
+}
+
+/**
+ * 执行一次单页搜狗微信搜索,含全部反爬增强项:
+ * 会话预热 + 会话 cookie jar(同一 attempt 内共享)、请求间限速抖动、
+ * 命中反爬后按指数退避重建全新会话重试(`cfg.maxSearchAttempts` 次)、
+ * 跳转解析命中反爬时短路整页并标记 blocked。
  * @param cfg - 已解析默认值的插件配置。
  * @param query - 搜索关键词。
  * @param page - 页码,从 1 开始。
  * @param signal - 可选的取消信号。
- * @returns 本页结果、是否命中反爬拦截,以及失败原因(`error`,成功时省略)。
+ * @param resolveUrls - 是否逐条解析真实链接;false 时 `real_url` 全为空串,
+ *   由调用方按需补齐。默认 true。
+ * @param sharedJar - 翻页聚合时可传入调用方持有的共享会话 jar:第 1 次尝试
+ *   直接复用该会话(调用方已预热,不再重复请求首页),重试时仍重建全新会话。
+ * @returns 本页结果、是否命中反爬拦截、建议等待秒数(`retry_after_seconds`,
+ *   仅 blocked 时),以及失败原因(`error`,成功时省略)。
  */
 export async function doSearch(
   cfg: ResolvedConfig,
   query: string,
   page: number,
   signal?: AbortSignal,
+  resolveUrls: boolean = true,
+  sharedJar?: Map<string, string>,
 ): Promise<SearchPageResult> {
-  for (let attempt = 1; attempt <= MAX_SEARCH_ATTEMPTS; attempt++) {
-    const jar = new Map<string, string>()
+  for (let attempt = 1; attempt <= cfg.maxSearchAttempts; attempt++) {
+    // 共享会话只在第 1 次尝试沿用调用方传入的 jar 并跳过预热;
+    // 其余情况(含每次重试)都重建全新会话,避免被标记的会话继续撞墙。
+    const reuseShared = sharedJar !== undefined && attempt === 1
+    const jar = reuseShared ? sharedJar : new Map<string, string>()
+    // 会话预热:先取得 SNUID/SUV 等会话 cookie 再发搜索请求,
+    // 降低冷启动会话被风控识别为机器人的概率;预热自身的传输失败不阻断。
+    // 预热页本身命中反爬说明会话尚未建立就被拦截,直接按反爬路径退避重试。
+    const warmedUp = reuseShared ? true : await warmUpSession(cfg, jar, signal)
+    if (!warmedUp) {
+      if (!(await backoffBeforeRetry(cfg, attempt, signal))) return blockedPageResult(cfg)
+      continue
+    }
     let res
     try {
       res = await fetchOnce(SEARCH_URL, {
-        headers: searchHeaders(query),
+        headers: searchHeaders(cfg, query, page),
         params: {
           type: 2,
           s_from: 'input',
@@ -203,43 +400,65 @@ export async function doSearch(
     } catch (error) {
       // 外部取消:向上传播,由框架按"工具被取消"处理,而非伪装成空结果。
       if (signal?.aborted) throw error
-      // 传输层异常(超时/DNS/连接失败)与"搜索确实没有结果"必须可区分:
-      // 记入 error 字段,而不是静默返回空结果。
-      return { results: [], blocked: false, error: errorText(error) }
+      // 传输层异常(超时/DNS/连接失败)属瞬时失败:与反爬同样按指数退避
+      // 重建会话重试;用尽后把最后一次 error 带出,而不是静默返回空结果,
+      // 与"搜索确实没有结果"保持可区分。
+      if (!(await backoffBeforeRetry(cfg, attempt, signal))) {
+        return { results: [], blocked: false, error: errorText(error) }
+      }
+      continue
     }
     updateJar(jar, res.setCookies)
 
     if (res.status !== 200) {
       const blocking = BLOCKING_STATUSES.has(res.status)
-      // 403/429/503 是搜狗拦爬的常见形态,与反爬页同样重建会话重试一次。
-      if (blocking && attempt < MAX_SEARCH_ATTEMPTS) {
-        await jitterDelay(cfg.retryDelayMs, cfg.retryDelayMs + 1000, signal)
-        continue
+      // 403/429/503 是搜狗拦爬的常见形态,与反爬页同样重建会话重试,
+      // 用尽后按服务端 Retry-After(如有)给出建议等待秒数。
+      if (blocking && !(await backoffBeforeRetry(cfg, attempt, signal))) {
+        return { ...blockedPageResult(cfg, [], res.retryAfterSeconds), error: `搜狗返回 HTTP ${res.status}` }
       }
-      return { results: [], blocked: blocking, error: `搜狗返回 HTTP ${res.status}` }
+      if (!blocking) return { results: [], blocked: false, error: `搜狗返回 HTTP ${res.status}` }
+      continue
     }
 
     if (isAntiSpider(res.body, res.finalUrl)) {
-      if (attempt < MAX_SEARCH_ATTEMPTS) {
-        await jitterDelay(cfg.retryDelayMs, cfg.retryDelayMs + 1000, signal)
-        continue
+      if (!(await backoffBeforeRetry(cfg, attempt, signal))) {
+        return blockedPageResult(cfg, [], res.retryAfterSeconds)
       }
-      return { results: [], blocked: true }
+      continue
     }
 
     const rows = extractSearchResults(res.body)
     const results: SearchRow[] = []
+    // 行对象只在这一处组装,blocked 短路与正常路径共用。
+    const pushRow = (row: RawSearchRow, link: string, realUrl: string): void => {
+      results.push({
+        title: row.title, link, real_url: realUrl, publish_time: row.publish_time,
+        account: row.account, snippet: row.snippet, page: String(page),
+      })
+    }
     for (const row of rows) {
       const link = absolutizeLink(row.link)
       // 非搜狗域的绝对链接视为不可信(防会话 cookie 外泄),整行丢弃。
       if (link === '') continue
+      if (!resolveUrls) {
+        pushRow(row, link, '')
+        continue
+      }
       await jitterDelay(cfg.linkDelayMs, cfg.linkDelayMs + cfg.linkDelayJitterMs, signal)
-      const real_url = await resolveRealUrl(cfg, link, jar, signal)
-      results.push({ title: row.title, link, real_url, publish_time: row.publish_time, page: String(page) })
+      const resolved = await resolveRealUrlDetailed(cfg, link, jar, signal)
+      // 跳转阶段命中反爬说明会话已被污染:剩余链接不再逐条请求——
+      // 只会浪费限速时间并加重风控记录。已解析的行保留,未解析的行
+      // `real_url` 为空串,整体按 blocked 返回。
+      if (resolved.blocked) {
+        pushRow(row, link, '')
+        return blockedPageResult(cfg, results)
+      }
+      pushRow(row, link, resolved.url)
     }
     return { results, blocked: false }
   }
-  return { results: [], blocked: true }
+  return blockedPageResult(cfg)
 }
 
 /**
@@ -247,38 +466,146 @@ export async function doSearch(
  * 硬钳制;页间执行限速抖动;空页(已无更多结果)、命中反爬或某页出错
  * 立即停止,并把该页的 `blocked`/`error` 原样带出,避免中间页的失败
  * 被"聚合成功"掩盖。
+ * 跨页按 `real_url`(缺失时退化为 `link`)去重,搜狗多页之间偶发的
+ * 重复条目不再重复呈现。
  * 与原 Python MCP 的翻页终止条件保持一致。
  * @param cfg - 已解析默认值的插件配置。
  * @param query - 搜索关键词。
  * @param maxPages - 请求的最大翻页数(默认入口层取 10)。
  * @param signal - 可选的取消信号。
- * @returns 聚合结果、是否命中反爬拦截,以及中途失败原因(`error`,成功时省略)。
+ * @param resolveUrls - 是否逐条解析真实链接;透传给 {@link doSearch}。默认 true。
+ * @returns 聚合结果、是否命中反爬拦截、建议等待秒数(`retry_after_seconds`,
+ *   仅 blocked 时),以及中途失败原因(`error`,成功时省略)。
  */
 export async function doSearchAll(
   cfg: ResolvedConfig,
   query: string,
   maxPages: number,
   signal?: AbortSignal,
+  resolveUrls: boolean = true,
 ): Promise<SearchPageResult> {
   const limit = Math.min(Math.max(0, Math.floor(maxPages)), cfg.maxPages)
   const results: SearchRow[] = []
+  // 整个聚合过程共享一个会话:仅预热一次,后续每页与链接解析复用,
+  // 避免每页弃旧建新会话(多一次首页请求,且频繁换会话本身就是机器人特征);
+  // 预热即被拦时退回每页自建会话,由 doSearch 的重试路径处理。
+  const sharedJar = new Map<string, string>()
+  const warmedUp = await warmUpSession(cfg, sharedJar, signal)
+  const jar = warmedUp ? sharedJar : undefined
+  // 同一文章可能在一页解析出 real_url、在另一页仅剩跳转 link:
+  // 两个键各自记录、命中任一即视为重复。
+  const seenReal = new Set<string>()
+  const seenLink = new Set<string>()
   for (let page = 1; page <= limit; page++) {
     if (page > 1) await jitterDelay(cfg.pageDelayMs, cfg.pageDelayMs + cfg.pageDelayJitterMs, signal)
-    const pageResult = await doSearch(cfg, query, page, signal)
-    results.push(...pageResult.results)
+    const pageResult = await doSearch(cfg, query, page, signal, resolveUrls, jar)
+    for (const row of pageResult.results) {
+      const duplicated =
+        (row.real_url !== '' && seenReal.has(row.real_url)) || (row.link !== '' && seenLink.has(row.link))
+      if (duplicated) continue
+      if (row.real_url !== '') seenReal.add(row.real_url)
+      if (row.link !== '') seenLink.add(row.link)
+      results.push(row)
+    }
     if (pageResult.blocked || pageResult.error !== undefined || pageResult.results.length === 0) {
-      const aggregated: SearchPageResult = { results, blocked: pageResult.blocked }
-      if (pageResult.error !== undefined) aggregated.error = pageResult.error
-      return aggregated
+      // 仅 results 用聚合行覆盖,blocked/error/retry_after_seconds 原样透传。
+      return { ...pageResult, results }
     }
   }
   return { results, blocked: false }
+}
+
+/** `resolve_weixin_links` 单次接受的链接数量上限,防止误传超长列表打爆搜狗。 */
+export const MAX_RESOLVE_LINKS = 50
+
+/**
+ * 批量还原搜狗跳转链接为微信公众号真实链接(供 `resolve_urls=false` 的
+ * 搜索结果事后按需解析)。整个过程共享一个会话:仅预热一次,逐条解析,
+ * 条间按 `linkDelayMs` 抖动限速;重复出现的同一跳转链接只在首次解析时
+ * 发请求,其余直接复用结果;非搜狗域的非法链接直接返回空串不发请求。
+ * 预热失败不阻断流程(链接解析自带状态码处理);解析失败的链接返回空串;
+ * 外部取消信号触发时向上抛出 AbortError 交由框架按取消处理。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param links - 搜狗跳转链接列表(相对或绝对),最多 `MAX_RESOLVE_LINKS` 条。
+ * @param signal - 可选的取消信号。
+ * @returns 与输入顺序一致的还原结果;`link` 为绝对化后的链接(非法输入
+ *   原样回显),`real_url` 解析失败为空串。
+ */
+export async function resolveLinks(
+  cfg: ResolvedConfig,
+  links: readonly string[],
+  signal?: AbortSignal,
+): Promise<LinksResolveResult> {
+  const results: LinkResolveRow[] = []
+  const jar = new Map<string, string>()
+  // 调用内备忘:同一跳转链接(含解析失败的情形)只请求一次。
+  const memo = new Map<string, string>()
+  // 预热仅提升成功率,失败(含首页即被拦)不阻断流程。
+  await warmUpSession(cfg, jar, signal)
+  for (const raw of links.slice(0, MAX_RESOLVE_LINKS)) {
+    if (signal?.aborted) throw abortReasonOf(signal)
+    const link = absolutizeLink(raw)
+    if (link === '') {
+      results.push({ link: raw, real_url: '' })
+      continue
+    }
+    const memoHit = memo.get(link)
+    if (memoHit !== undefined) {
+      results.push({ link, real_url: memoHit })
+      continue
+    }
+    await jitterDelay(cfg.linkDelayMs, cfg.linkDelayMs + cfg.linkDelayJitterMs, signal)
+    const realUrl = (await resolveRealUrlDetailed(cfg, link, jar, signal)).url
+    memo.set(link, realUrl)
+    results.push({ link, real_url: realUrl })
+  }
+  return { results }
+}
+
+/**
+ * 文章正文 LRU 缓存:键为真实链接,值为成功提取的正文。
+ * 容量由 `cfg.articleCacheCapacity` 控制(0 表示禁用)。
+ */
+const articleCache = new Map<string, string>()
+
+/**
+ * 读取正文缓存并以 LRU 方式提升该条目为最近使用。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param realUrl - 文章真实链接(缓存键)。
+ * @returns 命中的正文;未命中或缓存禁用为 undefined。
+ */
+function cachedArticle(cfg: ResolvedConfig, realUrl: string): string | undefined {
+  if (cfg.articleCacheCapacity <= 0) return undefined
+  const hit = articleCache.get(realUrl)
+  if (hit === undefined) return undefined
+  articleCache.delete(realUrl)
+  articleCache.set(realUrl, hit)
+  return hit
+}
+
+/**
+ * 写入正文缓存并按容量裁剪最旧条目(缓存禁用时为空操作)。
+ * @param cfg - 已解析默认值的插件配置。
+ * @param realUrl - 文章真实链接(缓存键)。
+ * @param text - 成功提取的正文。
+ */
+function storeArticle(cfg: ResolvedConfig, realUrl: string, text: string): void {
+  if (cfg.articleCacheCapacity <= 0) return
+  articleCache.set(realUrl, text)
+  while (articleCache.size > cfg.articleCacheCapacity) {
+    const oldest = articleCache.keys().next().value
+    if (oldest === undefined) break
+    articleCache.delete(oldest)
+  }
 }
 
 /**
  * 抓取微信公众号文章正文。任何失败都不抛异常,而是返回
  * `"获取文章内容失败: <原因>"` 形式的字符串;仅外部取消信号触发时
  * 向上抛出 AbortError,交由框架按取消处理。
+ * 增强项:成功正文按 LRU 缓存(`cfg.articleCacheCapacity`,0 禁用);
+ * 429/5xx/网络异常这类瞬时失败自动退避后重试一次,退避优先遵循服务端
+ * `Retry-After` 头,缺省时用本地固定抖动。
  * @param cfg - 已解析默认值的插件配置。
  * @param realUrl - 微信公众号文章真实链接。
  * @param referer - 可选 Referer 请求头。
@@ -294,23 +621,56 @@ export async function doArticle(
   if (!realUrl || !realUrl.startsWith(ARTICLE_URL_PREFIX)) {
     return `${ARTICLE_FAILURE_PREFIX} 未拿到有效的微信公众号文章链接`
   }
-  try {
-    const res = await fetchOnce(realUrl, {
-      headers: articleHeaders(referer ?? 'https://mp.weixin.qq.com/'),
-      timeoutMs: cfg.requestTimeoutMs,
-      maxBodyBytes: cfg.maxOutputBytes,
-      signal,
-    })
-    if (res.status !== 200) {
-      return `${ARTICLE_FAILURE_PREFIX} HTTP 状态码 ${res.status}`
+  const cached = cachedArticle(cfg, realUrl)
+  if (cached !== undefined) return cached
+
+  const headers = browserHeaders(cfg, referer ?? 'https://mp.weixin.qq.com/')
+  const attemptOnce = async (): Promise<{
+    ok: boolean
+    text: string
+    retryable: boolean
+    retryAfterSeconds?: number
+  }> => {
+    try {
+      const res = await fetchOnce(realUrl, {
+        headers,
+        timeoutMs: cfg.requestTimeoutMs,
+        maxBodyBytes: cfg.maxOutputBytes,
+        signal,
+      })
+      if (res.status !== 200) {
+        // 429 与 5xx 是典型的瞬时失败,值得重试;其余状态码重试无益。
+        const retryable = res.status === 429 || res.status >= 500
+        return {
+          ok: false,
+          text: `HTTP 状态码 ${res.status}`,
+          retryable,
+          retryAfterSeconds: res.retryAfterSeconds,
+        }
+      }
+      const text = extractArticleText(res.body)
+      if (!text) return { ok: false, text: '未能解析到正文内容', retryable: false }
+      return { ok: true, text, retryable: false }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return { ok: false, text: errorText(error), retryable: true }
     }
-    const text = extractArticleText(res.body)
-    if (!text) {
-      return `${ARTICLE_FAILURE_PREFIX} 未能解析到正文内容`
-    }
-    return text
-  } catch (error) {
-    if (signal?.aborted) throw error
-    return `${ARTICLE_FAILURE_PREFIX} ${error instanceof Error ? error.message : String(error)}`
   }
+
+  let outcome = await attemptOnce()
+  if (!outcome.ok && outcome.retryable) {
+    // 优先遵循服务端 Retry-After 头;缺省时按本地固定抖动退避后重试一次。
+    const retryAfterMs = (outcome.retryAfterSeconds ?? 0) * 1000
+    if (retryAfterMs > 0) {
+      await jitterDelay(retryAfterMs, retryAfterMs, signal)
+    } else {
+      await jitterDelay(1500, 2500, signal)
+    }
+    outcome = await attemptOnce()
+  }
+  if (outcome.ok) {
+    storeArticle(cfg, realUrl, outcome.text)
+    return outcome.text
+  }
+  return `${ARTICLE_FAILURE_PREFIX} ${outcome.text}`
 }

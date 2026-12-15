@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
   absolutizeLink,
@@ -11,12 +8,7 @@ import {
   isAntiSpider,
   stripTags,
 } from '../src/parse.ts'
-
-const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
-
-function fixture(name: string): string {
-  return readFileSync(join(FIXTURES_DIR, name), 'utf8')
-}
+import { fixture, REAL_URL } from './helpers/mock-response.ts'
 
 describe('decodeEntities', () => {
   it('解码常见命名实体', () => {
@@ -57,8 +49,14 @@ describe('isAntiSpider', () => {
     expect(isAntiSpider('正常内容', 'https://weixin.sogou.com/antispider/?from=x')).toBe(true)
   })
 
-  it('响应体含 seccoderight 判定为拦截', () => {
+  it('响应体含 seccode 结构(div id="seccodeRight")判定为拦截', () => {
     expect(isAntiSpider('<div id="seccodeRight">验证</div>', 'https://weixin.sogou.com/weixin')).toBe(true)
+  })
+
+  it('响应体含中文拦截文案判定为拦截', () => {
+    expect(isAntiSpider('<div>请输入验证码</div>', 'https://weixin.sogou.com/weixin')).toBe(true)
+    expect(isAntiSpider('<div>您的访问出错了</div>', 'https://weixin.sogou.com/weixin')).toBe(true)
+    expect(isAntiSpider('<div>当前访问过于频繁,请稍后再试</div>', 'https://weixin.sogou.com/weixin')).toBe(true)
   })
 
   it('响应体含 anti.min.css 判定为拦截', () => {
@@ -67,6 +65,23 @@ describe('isAntiSpider', () => {
 
   it('正常响应不判定为拦截', () => {
     expect(isAntiSpider('<div>正常搜索结果</div>', 'https://weixin.sogou.com/weixin?query=test')).toBe(false)
+  })
+
+  it('含结果页标题锚点的页面即使正文出现验证码类文案也只是业务内容,不判定为拦截(误报回归)', () => {
+    const anchor = '<a href="/link?url=a" id="sogou_vr_11002601_title_0">短信验证码收不到怎么办</a>'
+    expect(isAntiSpider(`${anchor}<p>请输入验证码获取全文</p>`, 'https://weixin.sogou.com/weixin?query=验证码')).toBe(false)
+    expect(isAntiSpider(`${anchor}<script>var seccodeInput;</script>`, 'https://weixin.sogou.com/weixin?query=验证码')).toBe(false)
+  })
+
+  it('标题锚点不能豁免结构指纹与 antispider 跳转', () => {
+    const anchor = '<a href="/link?url=a" id="sogou_vr_11002601_title_0">标题</a>'
+    expect(isAntiSpider(`${anchor}<link href="/antispider/static/css/anti.min.css">`, 'https://weixin.sogou.com/weixin')).toBe(true)
+    expect(isAntiSpider(anchor, 'https://weixin.sogou.com/antispider/?from=x')).toBe(true)
+  })
+
+  it('真实反爬 fixture 在非 antispider 跳转下仍判定为拦截(无锚点时文本兜底生效)', () => {
+    const html = fixture('search-page-antispider.html')
+    expect(isAntiSpider(html, 'https://weixin.sogou.com/weixin?query=test')).toBe(true)
   })
 
   it('使用真实反爬 fixture 判定为拦截', () => {
@@ -85,17 +100,53 @@ describe('extractSearchResults', () => {
       title: '公众号测试文章标题一 & 特辑',
       link: '/link?url=abc123',
       publish_time: '2024-01-01',
+      account: '',
+      snippet: '',
     })
     expect(rows[1]).toEqual({
       title: '测试文章标题二<完整版>',
       link: 'https://weixin.sogou.com/link?url=def456',
       publish_time: '2024-02-15',
+      account: '',
+      snippet: '',
     })
     expect(rows[2]).toEqual({
       title: '测试文章标题三 完',
       link: '/link?url=ghi789',
       publish_time: '2024-03-20',
+      account: '',
+      snippet: '',
     })
+  })
+
+  it('公众号名称匹配按 class 分词,连字符类名中段不误配', () => {
+    const html =
+      '<a href="/link?url=a" id="sogou_vr_11002601_title_0">第一条</a>' +
+      '<a href="/author?x=1" class="foo-account-bar">不应命中</a>' +
+      '<a href="/author?y=2" class="account info-link">科技早报</a>' +
+      '<a href="/link?url=b" id="sogou_vr_11002601_title_1">第二条</a>'
+
+    const rows = extractSearchResults(html)
+
+    expect(rows[0]?.account).toBe('科技早报')
+    expect(rows[1]?.account).toBe('')
+  })
+
+  it('按结果块配对公众号名称与摘要,并解码实体', () => {
+    const html =
+      '<a href="/link?url=a" id="sogou_vr_11002601_title_0">第一条</a>' +
+      '<a href="/author?x=1" class="account">科技早报</a>' +
+      '<p class="txt-info">第一段摘要 &amp; 说明</p>' +
+      '<a href="/link?url=b" id="sogou_vr_11002601_title_1">第二条</a>'
+
+    const rows = extractSearchResults(html)
+
+    expect(rows).toHaveLength(2)
+    expect(rows[0]?.account).toBe('科技早报')
+    expect(rows[0]?.snippet).toBe('第一段摘要 & 说明')
+    // 第二条之后没有 account/txt-info 节点,应为空串而非错位沿用。
+    expect(rows[1]?.account).toBe('')
+    expect(rows[1]?.snippet).toBe('')
   })
 
   it('未匹配到标题节点时返回空数组', () => {
@@ -164,9 +215,7 @@ describe('absolutizeLink', () => {
 describe('extractRealUrl', () => {
   it('拼接多段 url += 片段并剔除 @ 干扰符', () => {
     const html = fixture('link-redirect.html')
-    expect(extractRealUrl(html)).toBe(
-      'https://mp.weixin.qq.com/s?__biz=MjM5NDgwNTE1MQ==&mid=22441122&idx=1&sn=abc123def456',
-    )
+    expect(extractRealUrl(html)).toBe(REAL_URL)
   })
 
   it('没有 url += 片段时返回空串', () => {

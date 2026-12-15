@@ -66,16 +66,23 @@ export function stripTags(html: string): string {
 
 /**
  * 判定响应是否命中搜狗/微信反爬拦截页。
- * 三个条件(小写匹配)任一命中即视为拦截:最终 URL 含 `antispider`;
- * 响应体含 `seccoderight`;响应体含 `anti.min.css`。
+ * 任一命中即视为拦截:
+ * - 最终 URL 含 `antispider`(如 `/antispider/` 跳转);
+ * - 响应体含拦截页独有资源 `anti.min.css`。
+ * 文本信号仅作兜底——页面不含结果页标题锚点时,响应体含验证码特征
+ * (`seccode`)或中文拦截文案(请输入验证码/您的访问出错了/访问过于频繁)
+ * 才判定拦截:正常结果页正文(标题/摘要)可能出现"验证码"等字样,
+ * 那只是业务内容,不能据此把好页误判为拦截页。
  * @param body - 响应体原文。
  * @param finalUrl - 跟随跳转后的最终 URL。
  * @returns 是否命中反爬拦截。
  */
 export function isAntiSpider(body: string, finalUrl: string): boolean {
-  return /antispider/i.test(finalUrl)
-    || /seccoderight/i.test(body)
-    || /anti\.min\.css/i.test(body)
+  if (/antispider/i.test(finalUrl)) return true
+  if (/anti\.min\.css/i.test(body)) return true
+  if (TITLE_ID_RE.test(body)) return false
+  return /seccode/i.test(body)
+    || /请输入验证码|您的访问出错了|访问过于频繁/.test(body)
 }
 
 const TITLE_ANCHOR_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi
@@ -83,6 +90,7 @@ const TITLE_ID_RE = /id\s*=\s*"sogou_vr_11002601_title_\d+"/i
 const HREF_RE = /href\s*=\s*"([^"]*)"/i
 const TIME_SPAN_RE = /<span\b([^>]*)>([\s\S]*?)<\/span>/gi
 const CLASS_ATTR_RE = /class\s*=\s*"([^"]*)"/i
+const SNIPPET_P_RE = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi
 
 const TIME_CONVERT_RE = /timeConvert\('(\d+)'\)/
 
@@ -105,9 +113,40 @@ function normalizePublishTime(raw: string): string {
 }
 
 /**
+ * 按「class 分词包含目标类名」收集节点:对 `tagRe` 的每个匹配取其属性段
+ * 中的 class 属性,按空白分词后精确匹配类名(`\b` 正则会误配连字符类名
+ * 中段,如 `foo-account-bar`)。匹配节点的位置与去标签、解码、修剪后的
+ * 文本一并返回,供调用方按标题锚点区间配对。
+ * @param html - 页面 HTML。
+ * @param tagRe - 带捕获组的全局标签正则:组 1 为属性段、组 2 为内容。
+ * @param className - 目标 class 类名(按分词精确匹配)。
+ * @returns 匹配节点列表(文档内位置 + 规整后的文本)。
+ */
+function collectByClass(
+  html: string,
+  tagRe: RegExp,
+  className: string,
+): Array<{ index: number; value: string }> {
+  const found: Array<{ index: number; value: string }> = []
+  for (const match of html.matchAll(tagRe)) {
+    const attrs = match[1] ?? ''
+    const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
+    const classes = classAttr.split(/\s+/).filter(Boolean)
+    if (!classes.includes(className)) continue
+    found.push({
+      index: match.index ?? 0,
+      value: decodeEntities(stripTags(match[2] ?? '')).trim(),
+    })
+  }
+  return found
+}
+
+/**
  * 从搜狗微信搜索结果页 HTML 中解析标题/链接与发布时间。
  * 标题节点特征:`id="sogou_vr_11002601_title_N"` 的 `<a>` 标签。
  * 时间节点特征:`class` 含 `s2` 的 `<span>` 标签。
+ * 公众号名称节点特征:`class` 含 `account` 的 `<a>` 标签。
+ * 摘要节点特征:`class` 含 `txt-info` 的 `<p>` 标签。
  *
  * 时间按"结果块"归属而非按下标配对:每个标题锚点划定自己的区间
  * (`[本锚点位置, 下一个锚点位置)`),只在该区间内寻找时间节点。
@@ -117,35 +156,38 @@ function normalizePublishTime(raw: string): string {
  * @returns 解析出的行,链接尚未绝对化。
  */
 export function extractSearchResults(html: string): RawSearchRow[] {
+  // 标题锚点与公众号锚点同为 <a> 标签:一次全量扫描同时分类,
+  // 避免对整页 HTML 跑两遍相同的 matchAll。
   const titles: Array<{ index: number; link: string; title: string }> = []
+  const accounts: Array<{ index: number; value: string }> = []
   for (const match of html.matchAll(TITLE_ANCHOR_RE)) {
     const attrs = match[1] ?? ''
-    if (!TITLE_ID_RE.test(attrs)) continue
-    const href = HREF_RE.exec(attrs)?.[1] ?? ''
-    const title = decodeEntities(stripTags(match[2] ?? '')).trim()
-    titles.push({ index: match.index ?? 0, link: href, title })
+    const text = decodeEntities(stripTags(match[2] ?? '')).trim()
+    if (TITLE_ID_RE.test(attrs)) {
+      const href = HREF_RE.exec(attrs)?.[1] ?? ''
+      titles.push({ index: match.index ?? 0, link: href, title: text })
+      continue
+    }
+    const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
+    if (!classAttr.split(/\s+/).filter(Boolean).includes('account')) continue
+    accounts.push({ index: match.index ?? 0, value: text })
   }
 
-  const times: Array<{ index: number; value: string }> = []
-  for (const match of html.matchAll(TIME_SPAN_RE)) {
-    const attrs = match[1] ?? ''
-    const classAttr = CLASS_ATTR_RE.exec(attrs)?.[1] ?? ''
-    const classes = classAttr.split(/\s+/).filter(Boolean)
-    if (!classes.includes('s2')) continue
-    times.push({
-      index: match.index ?? 0,
-      value: normalizePublishTime(decodeEntities(stripTags(match[2] ?? '')).trim()),
-    })
-  }
+  const times = collectByClass(html, TIME_SPAN_RE, 's2')
+    .map(item => ({ ...item, value: normalizePublishTime(item.value) }))
+  const snippets = collectByClass(html, SNIPPET_P_RE, 'txt-info')
 
   return titles.map((entry, i) => {
     // 本条结果的区间止于下一个标题锚点;末条则延伸到文档结尾。
     const regionEnd = titles[i + 1]?.index ?? html.length
-    const time = times.find(item => item.index > entry.index && item.index < regionEnd)
+    const inRegion = (item: { index: number }): boolean =>
+      item.index > entry.index && item.index < regionEnd
     return {
       title: entry.title,
       link: entry.link,
-      publish_time: time?.value ?? '',
+      publish_time: times.find(inRegion)?.value ?? '',
+      account: accounts.find(inRegion)?.value ?? '',
+      snippet: snippets.find(inRegion)?.value ?? '',
     }
   })
 }

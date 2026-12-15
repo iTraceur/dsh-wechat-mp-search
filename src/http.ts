@@ -31,6 +31,8 @@ export interface FetchOnceResult {
   body: string
   /** 本次响应携带的全部 `Set-Cookie` 值。 */
   setCookies: string[]
+  /** 服务端 `Retry-After` 头的秒数(RFC 9110);仅解析数字形式,HTTP 日期形式或缺省为 undefined。 */
+  retryAfterSeconds?: number
 }
 
 /**
@@ -163,7 +165,10 @@ async function fetchFollowingRedirects(
   let current = target
   for (let hop = 0; ; hop++) {
     const headers: Record<string, string> = { ...opts.headers }
-    if (opts.cookieHeader && isCookieHost(current)) headers.Cookie = opts.cookieHeader
+    // 空 jar 会产生空串 Cookie 头;发送空 Cookie 头本身也是反爬特征,跳过。
+    if (opts.cookieHeader !== undefined && opts.cookieHeader !== '' && isCookieHost(current)) {
+      headers.Cookie = opts.cookieHeader
+    }
 
     const response = await fetch(current, {
       method: 'GET',
@@ -200,7 +205,7 @@ async function fetchFollowingRedirects(
  * 与超时,必要时截断响应体。
  * @param url - 请求目标 URL。
  * @param opts - 请求选项。
- * @returns 状态码、最终 URL、响应体与 Set-Cookie 列表。
+ * @returns 状态码、最终 URL、响应体、Set-Cookie 列表与 Retry-After 秒数。
  */
 export async function fetchOnce(url: string, opts: FetchOnceOptions): Promise<FetchOnceResult> {
   const target = new URL(url)
@@ -227,7 +232,21 @@ export async function fetchOnce(url: string, opts: FetchOnceOptions): Promise<Fe
     finalUrl,
     body,
     setCookies,
+    retryAfterSeconds: parseRetryAfterSeconds(response.headers),
   }
+}
+
+/**
+ * 解析 `Retry-After` 响应头(RFC 9110)的数字秒数形式;
+ * HTTP 日期形式、缺省或非正数返回 undefined,由调用方回退到本地退避策略。
+ * @param headers - 最终响应的 Headers 对象。
+ * @returns 建议等待的秒数,无法解析时为 undefined。
+ */
+function parseRetryAfterSeconds(headers: Headers): number | undefined {
+  const raw = headers.get('retry-after')?.trim() ?? ''
+  if (!/^\d+$/.test(raw)) return undefined
+  const seconds = Number(raw)
+  return seconds > 0 ? seconds : undefined
 }
 
 /**

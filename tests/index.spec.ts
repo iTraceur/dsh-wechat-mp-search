@@ -1,15 +1,13 @@
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, Config } from '../src/index.ts'
+import { fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
 
 /**
  * 构造一个只满足 `apply()` 实际用到的接口子集的假 Context。
  * `defineTool` 本身不 mock,真实执行其 schema 编译与校验逻辑,
- * 借此确认三个工具的 `parameters`/`output.schema` 均通过 dsh-tools 的编译期检查。
+ * 借此确认各工具的 `parameters`/`output.schema` 均通过 dsh-tools 的编译期检查。
  */
 function createFakeContext(): { ctx: Context; register: ReturnType<typeof vi.fn> } {
   const register = vi.fn((_definition: ToolDefinition) => () => {})
@@ -17,17 +15,41 @@ function createFakeContext(): { ctx: Context; register: ReturnType<typeof vi.fn>
   return { ctx, register }
 }
 
+/** 压平各延迟参数,让走抖动限速路径的用例保持毫秒级耗时。 */
+const FAST_DELAYS = {
+  pageDelayMs: 0,
+  pageDelayJitterMs: 0,
+  linkDelayMs: 0,
+  linkDelayJitterMs: 0,
+  retryDelayMs: 0,
+}
+
+/**
+ * 注册并取回指定工具的定义;延迟参数统一压平,额外配置经 `config` 覆盖。
+ * @param name - 工具名。
+ * @param config - 追加/覆盖的插件配置。
+ * @returns 已注册的工具定义。
+ */
+function getTool(name: string, config: Config = {}): ToolDefinition {
+  const { ctx, register } = createFakeContext()
+  apply(ctx, { ...FAST_DELAYS, ...config })
+  const definitions = register.mock.calls.map(call => call[0] as ToolDefinition)
+  const definition = definitions.find(def => def.name === name)
+  if (definition === undefined) throw new Error(`${name} 未注册`)
+  return definition
+}
+
 describe('apply', () => {
-  it('注册 3 个工具,名称与参数字段名和原 Python MCP 保持一致', () => {
+  it('注册 4 个工具,名称与参数字段名和原 Python MCP 保持一致', () => {
     const { ctx, register } = createFakeContext()
 
     expect(() => { apply(ctx, {}) }).not.toThrow()
 
-    expect(register).toHaveBeenCalledTimes(3)
+    expect(register).toHaveBeenCalledTimes(4)
     const definitions = register.mock.calls.map(call => call[0] as ToolDefinition)
     const byName = new Map(definitions.map(def => [def.name, def]))
 
-    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content'])
+    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content', 'resolve_weixin_links'])
 
     const search = byName.get('weixin_search')
     expect(search?.parameters).toMatchObject({
@@ -58,6 +80,15 @@ describe('apply', () => {
       },
       required: ['real_url'],
     })
+
+    const resolve = byName.get('resolve_weixin_links')
+    expect(resolve?.parameters).toMatchObject({
+      type: 'object',
+      properties: {
+        links: expect.objectContaining({ type: 'array' }),
+      },
+      required: ['links'],
+    })
   })
 
   it('搜索类工具的输出 schema 中所有 object 节点均显式声明 additionalProperties: false', () => {
@@ -86,6 +117,8 @@ describe('Config 校验', () => {
     expect(() => { Config({ requestTimeoutMs: 0 }) }).toThrow()
     expect(() => { Config({ linkDelayMs: -1 }) }).toThrow()
     expect(() => { Config({ maxPages: -1 }) }).toThrow()
+    expect(() => { Config({ maxSearchAttempts: 0 }) }).toThrow()
+    expect(() => { Config({ articleCacheCapacity: -1 }) }).toThrow()
   })
 
   it('合法空配置通过校验并填充默认值', () => {
@@ -101,22 +134,15 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
 <a href="/link?url=xyz" id="sogou_vr_11002601_title_0">单条标题</a>
 <span class="s2">2024-05-01</span>
 `
-  const LINK_REDIRECT_HTML = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'link-redirect.html'), 'utf8')
-
-  function mockResponse(body: string): Response {
-    return {
-      status: 200,
-      url: 'https://weixin.sogou.com/weixin',
-      text: () => Promise.resolve(body),
-      headers: { getSetCookie: () => [], get: () => null },
-    } as unknown as Response
-  }
+  const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 
   beforeEach(() => {
     fetchMock = vi.fn(async (input: string | URL) =>
-      String(input).includes('/link')
-        ? mockResponse(LINK_REDIRECT_HTML)
-        : mockResponse(ONE_ROW_SEARCH_HTML),
+      String(input) === 'https://weixin.sogou.com/'
+        ? mockResponse({ body: '' }) // 会话预热(首页)
+        : String(input).includes('/link')
+          ? mockResponse({ body: LINK_REDIRECT_HTML })
+          : mockResponse({ body: ONE_ROW_SEARCH_HTML }),
     )
     vi.stubGlobal('fetch', fetchMock)
   })
@@ -125,63 +151,80 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
     vi.unstubAllGlobals()
   })
 
-  function getSearchAllTool() {
-    const { ctx, register } = createFakeContext()
-    apply(ctx, {
-      pageDelayMs: 0,
-      pageDelayJitterMs: 0,
-      linkDelayMs: 0,
-      linkDelayJitterMs: 0,
-      retryDelayMs: 0,
-    })
-    const definitions = register.mock.calls.map(call => call[0] as ToolDefinition)
-    const searchAll = definitions.find(def => def.name === 'weixin_search_all')
-    if (searchAll === undefined) throw new Error('weixin_search_all 未注册')
-    return searchAll
-  }
-
   const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
 
-  it('args.max_pages 无法突破插件配置的 maxPages 硬上限', async () => {
-    const { ctx, register } = createFakeContext()
-    apply(ctx, {
-      maxPages: 2,
-      pageDelayMs: 0,
-      pageDelayJitterMs: 0,
-      linkDelayMs: 0,
-      linkDelayJitterMs: 0,
-      retryDelayMs: 0,
+  describe('resolve_weixin_links', () => {
+    it('批量还原:预热一次共享会话,逐条解析返回真实链接', async () => {
+      const resolve = getTool('resolve_weixin_links')
+
+      const result = await resolve.execute(
+        { links: ['https://weixin.sogou.com/link?url=a', '/link?url=b'] },
+        exec,
+      ) as { results: Array<{ link: string; real_url: string }> }
+
+      expect(result.results).toEqual([
+        { link: 'https://weixin.sogou.com/link?url=a', real_url: REAL_URL },
+        { link: 'https://weixin.sogou.com/link?url=b', real_url: REAL_URL },
+      ])
+      // 1 次共享预热 + 2 次链接解析。
+      expect(fetchMock).toHaveBeenCalledTimes(3)
     })
-    const definitions = register.mock.calls.map(call => call[0] as ToolDefinition)
-    const searchAll = definitions.find(def => def.name === 'weixin_search_all')
-    if (searchAll === undefined) throw new Error('weixin_search_all 未注册')
+
+    it('非搜狗域链接直接返回空串,不发起解析请求', async () => {
+      const resolve = getTool('resolve_weixin_links')
+
+      const result = await resolve.execute(
+        { links: ['https://example.com/article', '/link?url=b'] },
+        exec,
+      ) as { results: Array<{ link: string; real_url: string }> }
+
+      expect(result.results[0]).toEqual({ link: 'https://example.com/article', real_url: '' })
+      expect(result.results[1]?.real_url).not.toBe('')
+      // 1 次预热 + 仅 1 次合法链接的解析。
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  it('args.max_pages 无法突破插件配置的 maxPages 硬上限', async () => {
+    const searchAll = getTool('weixin_search_all', { maxPages: 2 })
 
     const result = await searchAll.execute({ query: '测试关键词', max_pages: 100 }, exec) as { blocked: boolean }
 
     expect(result.blocked).toBe(false)
     // maxPages 硬上限为 2:即便请求 100 页,也只执行 2 页,
-    // 每页 1 次搜索 + 1 次链接解析 = 共 4 次底层请求。
-    expect(fetchMock).toHaveBeenCalledTimes(4)
+    // 1 次共享预热 + 每页(1 次搜索 + 1 次链接解析)= 共 5 次底层请求。
+    expect(fetchMock).toHaveBeenCalledTimes(5)
   })
 
   it('args.max_pages 小于硬上限时按请求值执行', async () => {
-    const searchAll = getSearchAllTool()
+    const searchAll = getTool('weixin_search_all')
 
     await searchAll.execute({ query: '测试关键词', max_pages: 3 }, exec)
 
-    // 3 页 × (1 次搜索 + 1 次链接解析) = 6 次。
-    expect(fetchMock).toHaveBeenCalledTimes(6)
+    // 1 次共享预热 + 3 页 × (1 次搜索 + 1 次链接解析) = 7 次。
+    expect(fetchMock).toHaveBeenCalledTimes(7)
   })
 
   it('空页(已无更多结果)提前终止翻页', async () => {
-    fetchMock.mockImplementation(async () => mockResponse('<html><body>no results on this page</body></html>'))
-    const searchAll = getSearchAllTool()
+    fetchMock.mockImplementation(async () => mockResponse({ body: '<html><body>no results on this page</body></html>' }))
+    const searchAll = getTool('weixin_search_all')
 
     const result = await searchAll.execute({ query: '测试关键词', max_pages: 5 }, exec) as { results: unknown[]; blocked: boolean }
 
     expect(result.blocked).toBe(false)
     expect(result.results).toEqual([])
     // 第 1 页即为空页:立即停止,不再请求第 2~5 页。
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('resolve_urls 为 false 时不发起链接解析请求', async () => {
+    const searchAll = getTool('weixin_search_all')
+
+    await searchAll.execute({ query: '测试关键词', max_pages: 2, resolve_urls: false }, exec)
+
+    // 1 次共享预热 + 2 页搜索,无链接解析。
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const urls = fetchMock.mock.calls.map(call => String(call[0]))
+    expect(urls.some(url => url.includes('/link'))).toBe(false)
   })
 })

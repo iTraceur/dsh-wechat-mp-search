@@ -1,17 +1,9 @@
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMcpServer } from '../src/mcp-server.ts'
 import type { ResolvedConfig } from '../src/types.ts'
-
-const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
-
-function fixture(name: string): string {
-  return readFileSync(join(FIXTURES_DIR, name), 'utf8')
-}
+import { fixture, mockResponse } from './helpers/mock-response.ts'
 
 const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 const SEARCH_PAGE_HTML = fixture('search-page.html')
@@ -24,22 +16,6 @@ const FAST_CONFIG: Partial<ResolvedConfig> = {
   pageDelayMs: 0,
   pageDelayJitterMs: 0,
   retryDelayMs: 0,
-}
-
-interface MockResponseInit {
-  status?: number
-  url?: string
-  body?: string
-  setCookies?: string[]
-}
-
-function mockResponse(opts: MockResponseInit = {}): Response {
-  return {
-    status: opts.status ?? 200,
-    url: opts.url ?? 'https://weixin.sogou.com/weixin',
-    text: () => Promise.resolve(opts.body ?? ''),
-    headers: { getSetCookie: () => opts.setCookies ?? [] },
-  } as unknown as Response
 }
 
 /** 用 InMemoryTransport 连接一个真实 client 与被测 server。 */
@@ -70,20 +46,22 @@ afterEach(() => {
 })
 
 describe('createMcpServer', () => {
-  it('listTools 暴露 3 个工具,名称与必填参数和 dsh 入口一致', async () => {
+  it('listTools 暴露 4 个工具,名称与必填参数和 dsh 入口一致', async () => {
     const client = await connectPair()
 
     const { tools } = await client.listTools()
     const byName = new Map(tools.map(tool => [tool.name, tool]))
 
-    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content'])
+    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content', 'resolve_weixin_links'])
     expect(byName.get('weixin_search')?.inputSchema).toMatchObject({ type: 'object', required: ['query'] })
     expect(byName.get('weixin_search_all')?.inputSchema).toMatchObject({ type: 'object', required: ['query'] })
     expect(byName.get('get_weixin_article_content')?.inputSchema).toMatchObject({ type: 'object', required: ['real_url'] })
+    expect(byName.get('resolve_weixin_links')?.inputSchema).toMatchObject({ type: 'object', required: ['links'] })
   })
 
   it('callTool weixin_search 返回 JSON 序列化的结果行', async () => {
     fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 会话预热(首页)
       .mockResolvedValueOnce(mockResponse({ body: SEARCH_PAGE_HTML }))
       .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
       .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
@@ -95,6 +73,43 @@ describe('createMcpServer', () => {
 
     expect(parsed.blocked).toBe(false)
     expect(parsed.results).toHaveLength(3)
+  })
+
+  it('callTool resolve_weixin_links 批量还原真实链接', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 会话预热(首页)
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+    const client = await connectPair()
+
+    const res = await client.callTool({
+      name: 'resolve_weixin_links',
+      arguments: { links: ['https://weixin.sogou.com/link?url=a', '/link?url=b'] },
+    })
+    const parsed = JSON.parse(firstText(res)) as { results: Array<{ real_url: string }> }
+
+    expect(parsed.results).toHaveLength(2)
+    expect(parsed.results.every(row => row.real_url.startsWith('https://mp.weixin.qq.com/'))).toBe(true)
+    // 1 次共享预热 + 2 次链接解析。
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('callTool resolve_weixin_links 跳过非搜狗域链接', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' }))
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+    const client = await connectPair()
+
+    const res = await client.callTool({
+      name: 'resolve_weixin_links',
+      arguments: { links: ['https://example.com/a', 'https://weixin.sogou.com/link?url=b'] },
+    })
+    const parsed = JSON.parse(firstText(res)) as { results: Array<{ real_url: string }> }
+
+    expect(parsed.results[0]?.real_url).toBe('')
+    expect(parsed.results[1]?.real_url.startsWith('https://mp.weixin.qq.com/')).toBe(true)
+    // 1 次预热 + 仅 1 次合法链接的解析。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it('callTool get_weixin_article_content 对无效链接返回失败说明字符串', async () => {

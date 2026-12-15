@@ -1,30 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fetchOnce, jarToHeader, updateJar } from '../src/http.ts'
-
-interface MockResponseInit {
-  status?: number
-  url?: string
-  body?: string
-  setCookies?: string[]
-  /** 可选的 `Location` 响应头(3xx 跳转用)。 */
-  location?: string
-  /** 可选的流式响应体;提供时走 `response.body` 流式读取路径。 */
-  bodyStream?: ReadableStream<Uint8Array>
-}
-
-function mockResponse(opts: MockResponseInit = {}): Response {
-  const base: Record<string, unknown> = {
-    status: opts.status ?? 200,
-    url: opts.url ?? 'https://example.com/',
-    text: () => Promise.resolve(opts.body ?? ''),
-    headers: {
-      getSetCookie: () => opts.setCookies ?? [],
-      get: (name: string) => (name.toLowerCase() === 'location' ? opts.location ?? null : null),
-    },
-  }
-  if (opts.bodyStream !== undefined) base.body = opts.bodyStream
-  return base as unknown as Response
-}
+import { mockResponse } from './helpers/mock-response.ts'
 
 let fetchMock: ReturnType<typeof vi.fn>
 
@@ -205,6 +181,33 @@ describe('fetchOnce 跳转与 cookie 作用域', () => {
 
     expect(res.status).toBe(302)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('fetchOnce Retry-After 解析', () => {
+  it('数字秒数形式解析为 retryAfterSeconds', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ status: 429, extraHeaders: { 'retry-after': '42' } }))
+
+    const res = await fetchOnce('https://example.com/', { timeoutMs: 5000 })
+
+    expect(res.status).toBe(429)
+    expect(res.retryAfterSeconds).toBe(42)
+  })
+
+  it('HTTP 日期形式不解析为秒数', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ extraHeaders: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' } }))
+
+    const res = await fetchOnce('https://example.com/', { timeoutMs: 5000 })
+
+    expect(res.retryAfterSeconds).toBeUndefined()
+  })
+
+  it('响应无 Retry-After 头时 retryAfterSeconds 为 undefined', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse())
+
+    const res = await fetchOnce('https://example.com/', { timeoutMs: 5000 })
+
+    expect(res.retryAfterSeconds).toBeUndefined()
   })
 })
 

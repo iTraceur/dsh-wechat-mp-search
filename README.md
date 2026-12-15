@@ -14,20 +14,26 @@
 
 | 工具名                       | 参数                                                     | 说明                                                         |
 | ---------------------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
-| `weixin_search`              | `query: string`（必填）、`page?: number`（默认 1）       | 搜索单页结果，返回 `{ results, blocked, error? }`。          |
-| `weixin_search_all`          | `query: string`（必填）、`max_pages?: number`（默认 10） | 按页翻页搜索，直到达到页数上限、空页、命中反爬拦截或某页出错；`max_pages` 会被插件配置的硬上限（`maxPages`）截断。 |
-| `get_weixin_article_content` | `real_url: string`（必填）、`referer?: string`           | 抓取文章正文纯文本；失败时返回 `获取文章内容失败: ...` 字符串而非抛异常。 |
+| `weixin_search`              | `query: string`（必填）、`page?: number`（默认 1）、`resolve_urls?: boolean`（默认 true） | 搜索单页结果，返回 `{ results, blocked, retry_after_seconds?, error? }`。 |
+| `weixin_search_all`          | `query: string`（必填）、`max_pages?: number`（默认 10）、`resolve_urls?: boolean`（默认 true） | 按页翻页搜索，直到达到页数上限、空页、命中反爬拦截或某页出错；`max_pages` 会被插件配置的硬上限（`maxPages`）截断。 |
+| `get_weixin_article_content` | `real_url: string`（必填）、`referer?: string`           | 抓取文章正文纯文本；失败时返回 `获取文章内容失败: ...` 字符串而非抛异常。同链接重复抓取命中 LRU 缓存。 |
+| `resolve_weixin_links`       | `links: string[]`（必填，最多 50 条）                    | 批量还原搜狗跳转链接为真实链接，返回 `{ results: [{ link, real_url }] }`；适合对 `resolve_urls: false` 的搜索结果按需补齐。 |
 
-`weixin_search`/`weixin_search_all` 返回的每条结果字段：`title`、`link`（搜狗跳转链接）、`real_url`（还原后的微信公众号真实链接，解析失败为空串）、`publish_time`（取自该条结果所属的结果块，缺失为空串）、`page`。
+`weixin_search`/`weixin_search_all` 返回的每条结果字段：`title`、`link`（搜狗跳转链接）、`real_url`（还原后的微信公众号真实链接，`resolve_urls` 为 false 或解析失败时为空串）、`account`（公众号名称，缺失为空串）、`snippet`（结果摘要，缺失为空串）、`publish_time`（取自该条结果所属的结果块，缺失为空串）、`page`。`blocked` 为 true 时附带 `retry_after_seconds`（按退避策略估算的建议等待秒数）。
+
+`resolve_urls: false` 可跳过逐条解析（每条约 0.2-0.6s），大幅缩短多页聚合耗时；事后用 `resolve_weixin_links` 对需要的条目单独还原。
 
 ## 反爬 / 限流策略
 
-本插件进行了四项反爬增强，均可通过插件配置调整：
+本插件进行了以下反爬增强，均可通过插件配置调整：
 
-1. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给 `weixin.sogou.com`，也只从该域采集。
-2. **请求间限速抖动**：链接解析之间使用 `linkDelayMs` + `[0, linkDelayJitterMs)` 随机抖动延迟；`weixin_search_all` 翻页之间使用 `pageDelayMs` + `[0, pageDelayJitterMs)` 随机抖动延迟。
-3. **反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，重建一个全新会话（全新 cookie jar）重试一次；仍失败才判定为 `blocked: true`。
-4. **`max_pages` 硬上限**：`weixin_search_all` 的 `max_pages` 参数无法突破插件配置项 `maxPages`（默认 30）。
+1. **会话预热与跨页复用**：发起搜索前先请求一次搜狗首页建立会话；整个聚合过程（`weixin_search_all`）跨页共享同一会话，而非每页弃旧建新——频繁更换会话本身就是机器人特征，也省去每页一次首页请求。
+2. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给 `weixin.sogou.com`，也只从该域采集。
+3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置 UA（Chrome/Edge 142）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。
+4. **请求间限速抖动**：链接解析之间使用 `linkDelayMs` + `[0, linkDelayJitterMs)` 随机抖动延迟；`weixin_search_all` 翻页之间使用 `pageDelayMs` + `[0, pageDelayJitterMs)` 随机抖动延迟。
+5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
+6. **`max_pages` 硬上限**：`weixin_search_all` 的 `max_pages` 参数无法突破插件配置项 `maxPages`（默认 30）。
+7. **文章正文 LRU 缓存**：同链接重复抓取直接命中缓存（`articleCacheCapacity`，默认 32，0 禁用）。缓存没有过期时间——公众号文章发布后基本不变；如需强制刷新，重启进程或临时将容量设为 0。
 
 跳转由本插件手动跟随（上限 5 跳）而非交给 fetch 的 `redirect: 'follow'`：跨域跳转目标因此拿不到会话 cookie，其下发的 `Set-Cookie` 也不会被收进 jar。这两点是代码里的显式约束，而不是依赖运行时的隐式行为——`follow` 只暴露最终响应的 `Set-Cookie`，而中间跳转响应上的会被丢弃；jar 又是扁平的 name→value、不区分 domain，混入第三方域的 cookie 后会被随后的搜狗域请求一起发回。
 
@@ -35,7 +41,7 @@
 
 两个字段分工明确，避免把失败伪装成“搜索无结果”：
 
-- `blocked: true`：搜狗在拦我们。命中反爬验证页，或返回 `403`/`429`/`503` 这类明确的拒绝/限流状态码，且重建会话重试一次后仍然失败。
+- `blocked: true`：搜狗在拦我们。命中反爬验证页，或返回 `403`/`429`/`503` 这类明确的拒绝/限流状态码，且按指数退避重建会话重试至用尽（默认 3 次）后仍然失败；此时附带 `retry_after_seconds`。
 - `error`（可选，存在即表示本次调用失败）：传输层异常（超时、DNS、连接失败）或非预期状态码（如 `500`）。此时 `results` 必为空数组。
 - 两者都没有且 `results` 为空：搜索**确实**没有结果。
 
@@ -49,23 +55,26 @@
 | `maxOutputBytes`                    | `8000000`       | 响应体最大字节数；流式读取达到上限即停止下载并按字符边界截断。 |
 | `linkDelayMs` / `linkDelayJitterMs` | `200` / `400`   | 链接解析之间的最小延迟与随机抖动上限。                       |
 | `pageDelayMs` / `pageDelayJitterMs` | `1000` / `1000` | 翻页之间的最小延迟与随机抖动上限。                           |
-| `retryDelayMs`                      | `2500`          | 命中反爬后重建会话重试前的最小延迟。                         |
+| `retryDelayMs`                      | `2500`          | 指数退避的基准延迟（毫秒）：第 n 次重试前约等待 `retryDelayMs × 2^(n-1)`。 |
+| `maxSearchAttempts`                 | `3`             | 单次搜索命中反爬后的最大尝试次数（含首次）。                 |
+| `userAgent`                         | 内置 Chrome/Edge 142 | 搜狗请求使用的 User-Agent；空串回退内置默认值。              |
+| `articleCacheCapacity`              | `32`            | 文章正文 LRU 缓存容量（条）；0 表示禁用。                    |
 | `maxPages`                          | `30`            | `weixin_search_all` 的 `max_pages` 硬上限。                  |
 
 各数值配置项均有下界（如 `requestTimeoutMs >= 1`，延迟类 `>= 0`）：dsh 形态下非法值会在插件加载时被校验拒绝；MCP 形态（不经过配置校验）会将非法值（负数、`NaN` 等）回退为默认值。
 
 ## 兼容性（dsh 版本）
 
-`peerDependencies` 声明 `@deepseek-ai/dsh-tools: "^0.1.1-rc.2 || ^0.2.0-rc.1"`，即同时支持 0.1.x 与 0.2.x 两条 API 线，加载时不会被 dsh 的兼容性护栏拦下。
+`peerDependencies` 声明 `@deepseek-ai/dsh-tools: "^0.1.1-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1"`，即同时支持 0.1.x、0.2.x 与 0.3.x 三条 API 线，加载时不会被 dsh 的兼容性护栏拦下。
 
-本插件只用到 `defineTool`、`InferValue`、`ValueSchemaSpec`、`ToolDefinition`、`ToolRunContext` 这几个 API。dsh-tools 0.2 的改动（`code-mode` 模块重命名为 `ptc`、`CallId` 改名 `ToolCallId`、`JsonValue` 的导入源由 `dsh-session` 迁到 `dsh-util-values`）都不在本插件的使用面上，因此两条线可共用同一份代码。
+本插件只用到 `defineTool`、`InferValue`、`ValueSchemaSpec`、`ToolDefinition`、`ToolRunContext` 这几个 API。dsh-tools 0.2 的改动（`code-mode` 模块重命名为 `ptc`、`CallId` 改名 `ToolCallId`、`JsonValue` 的导入源由 `dsh-session` 迁到 `dsh-util-values`）都不在本插件的使用面上，因此各条线可共用同一份代码。
 
 dsh 的兼容性护栏（`pluginCompatibilityWarning`）只校验 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 命名的 peer，比较对象是 **dsh 自身版本**，且判定用 `semver.satisfies(version, range, { includePrerelease: true })`。两个要点：
 
 1. caret 的范围不会跨 minor：`^0.1.1-rc.2` 不含 0.2.x，所以 dsh 升级到 0.2.0 后必须显式补上 `^0.2.0-rc.x`，否则就会被拦下（这正是 0.1.0 遇到的问题）；
 2. 0.2.x 的下界取 `rc.1` 而非 `rc.2`：`^0.2.0-rc.2` 会把仍在 `0.2.0-rc.1` 的运行时判成不兼容。
 
-下界是**实测**出来的：0.1.1-rc.2、0.2.0-rc.1、0.2.0-rc.2 三个版本各自安装后，`tsc -p tsconfig.test.json` 与 `vitest run`（82 个用例）全部通过。升级 dsh 的 minor 线时，请同步更新 `devDependencies` 里的 `@deepseek-ai/dsh-tools`，让类型检查跟得上运行时。
+下界是**实测**出来的：0.1.1-rc.2、0.2.0-rc.1、0.2.0-rc.2 三个版本各自安装后，`tsc -p tsconfig.test.json` 与 `vitest run` 全部通过（用例数随版本演进增长，当前为 107 个；`devDependencies` 现固定在 0.2.0-rc.2）。升级 dsh 的 minor 线时，请同步更新 `devDependencies` 里的 `@deepseek-ai/dsh-tools`，让类型检查跟得上运行时。
 
 ## 安装
 

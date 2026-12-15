@@ -13,10 +13,28 @@ export interface SearchRow {
   link: string
   /** 还原后的微信公众号真实链接;解析失败为空串。 */
   real_url: string
+  /** 公众号名称(取自其所属结果块);缺失为空串。 */
+  account: string
+  /** 结果摘要文本(取自其所属结果块);缺失为空串。 */
+  snippet: string
   /** 本条结果的发布时间文本(取自其所属结果块);该条缺失为空串。 */
   publish_time: string
   /** 结果所在的搜索页码(字符串形式,与原 Python MCP 保持一致)。 */
   page: string
+}
+
+/** `resolve_weixin_links` 的单条还原结果。 */
+export interface LinkResolveRow {
+  /** 绝对化后的搜狗跳转链接;无法绝对化的输入原样回显。 */
+  link: string
+  /** 还原后的微信公众号真实链接;解析失败或非法输入为空串。 */
+  real_url: string
+}
+
+/** `resolve_weixin_links` 的完整结果。 */
+export interface LinksResolveResult {
+  /** 与输入顺序一致的还原结果列表。 */
+  results: LinkResolveRow[]
 }
 
 /** 一次单页搜索的完整结果。 */
@@ -25,9 +43,14 @@ export interface SearchPageResult {
   results: SearchRow[]
   /**
    * 是否命中反爬拦截:命中反爬页,或 403/429/503 这类明确的拒绝/限流状态码,
-   * 且重建会话重试一次后仍然失败。仅表示"搜狗在拦我们"。
+   * 且按指数退避重建会话重试至用尽后仍然失败。仅表示"搜狗在拦我们"。
    */
   blocked: boolean
+  /**
+   * `blocked` 为 true 时建议调用方等待的秒数(按退避策略估算),
+   * 帮助 Agent 决定重试节奏;未拦截时省略。
+   */
+  retry_after_seconds?: number
   /**
    * 失败原因;调用正常完成(含确实没有结果)时省略该字段。
    *
@@ -54,6 +77,12 @@ export interface ResolvedConfig {
   pageDelayJitterMs: number
   /** 命中反爬后重建会话重试前的最小延迟(毫秒)。默认 2500。 */
   retryDelayMs: number
+  /** 单次搜索的最大尝试次数(含首次),命中拦截后按指数退避重建会话重试。默认 3。 */
+  maxSearchAttempts: number
+  /** 搜狗请求使用的 User-Agent;空串回退默认值。 */
+  userAgent: string
+  /** 文章正文 LRU 缓存容量(条);0 表示禁用缓存。默认 32。 */
+  articleCacheCapacity: number
   /** `weixin_search_all` 的 `max_pages` 不可被参数突破的硬上限。默认 30。 */
   maxPages: number
 }
@@ -63,4 +92,6 @@ export interface RawSearchRow {
   title: string
   link: string
   publish_time: string
+  account: string
+  snippet: string
 }

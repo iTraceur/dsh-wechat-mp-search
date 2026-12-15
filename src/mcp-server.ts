@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * MCP server 入口:把本包的核心搜索/抓取能力(含四项反爬增强)以标准 MCP
+ * MCP server 入口:把本包的核心搜索/抓取能力(会话预热与复用、请求限速抖动、
+ * 命中反爬后指数退避重建会话重试、文章正文缓存)以标准 MCP
  * 工具形式暴露给任意 MCP 客户端(Claude Code / Cursor / Codex 等)。
  * 与 dsh 插件入口(`index.ts`)共享 `sogou.ts` 同一套核心逻辑,零配置运行。
- * 三个工具的 handler 均把 MCP 请求的 `extra.signal` 透传给核心逻辑,
+ * 各工具的 handler 均把 MCP 请求的 `extra.signal` 透传给核心逻辑,
  * 使客户端取消请求时能真正中断在途 HTTP 请求与限速等待。
  * @module dsh-wechat-mp-search/mcp-server
  */
@@ -13,7 +14,7 @@ import { pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { DEFAULT_MAX_PAGES, DEFAULT_PAGE, doArticle, doSearch, doSearchAll, resolveConfig } from './sogou.js'
+import { DEFAULT_MAX_PAGES, DEFAULT_PAGE, doArticle, doSearch, doSearchAll, MAX_RESOLVE_LINKS, resolveConfig, resolveLinks } from './sogou.js'
 import type { ResolvedConfig } from './types.js'
 
 const { version: PACKAGE_VERSION } = createRequire(import.meta.url)('../package.json') as { version: string }
@@ -32,10 +33,14 @@ function registerSearchTools(server: McpServer, cfg: ResolvedConfig): void {
       inputSchema: {
         query: z.string().describe('搜索关键词'),
         page: z.number().int().min(1).optional().describe('搜索结果页码,从 1 开始,默认 1'),
+        resolve_urls: z
+          .boolean()
+          .optional()
+          .describe('是否逐条把搜狗跳转链接还原为真实链接,默认 true;传 false 可跳过每条 0.2-0.6s 的解析开销'),
       },
     },
-    async ({ query, page }, extra) => {
-      const result = await doSearch(cfg, query, page ?? DEFAULT_PAGE, extra.signal)
+    async ({ query, page, resolve_urls }, extra) => {
+      const result = await doSearch(cfg, query, page ?? DEFAULT_PAGE, extra.signal, resolve_urls)
       return { content: jsonText(result) }
     },
   )
@@ -48,10 +53,32 @@ function registerSearchTools(server: McpServer, cfg: ResolvedConfig): void {
       inputSchema: {
         query: z.string().describe('搜索关键词'),
         max_pages: z.number().int().min(1).optional().describe('最多翻页数,默认 10;不可超过服务端硬上限'),
+        resolve_urls: z
+          .boolean()
+          .optional()
+          .describe('是否逐页解析每条结果的真实链接,默认 true;传 false 可大幅缩短多页聚合耗时,结果中 real_url 为空串'),
       },
     },
-    async ({ query, max_pages }, extra) => {
-      const result = await doSearchAll(cfg, query, max_pages ?? DEFAULT_MAX_PAGES, extra.signal)
+    async ({ query, max_pages, resolve_urls }, extra) => {
+      const result = await doSearchAll(cfg, query, max_pages ?? DEFAULT_MAX_PAGES, extra.signal, resolve_urls)
+      return { content: jsonText(result) }
+    },
+  )
+}
+
+/** 注册 `resolve_weixin_links` 批量链接还原工具。 */
+function registerResolveTool(server: McpServer, cfg: ResolvedConfig): void {
+  server.registerTool(
+    'resolve_weixin_links',
+    {
+      description:
+        '批量还原搜狗跳转链接为微信公众号文章真实链接;适合对 resolve_urls 为 false 的搜索结果按需补齐真实链接。',
+      inputSchema: {
+        links: z.array(z.string()).describe(`搜狗跳转链接列表(相对或绝对),最多 ${MAX_RESOLVE_LINKS} 条`),
+      },
+    },
+    async ({ links }, extra) => {
+      const result = await resolveLinks(cfg, links, extra.signal)
       return { content: jsonText(result) }
     },
   )
@@ -77,7 +104,7 @@ function registerArticleTool(server: McpServer, cfg: ResolvedConfig): void {
 }
 
 /**
- * 创建已注册三个微信公众号搜索工具的 MCP server。
+ * 创建已注册四个微信公众号搜索工具的 MCP server。
  * 供 stdio 启动与测试(InMemoryTransport)复用。
  * @param config - 可选配置覆盖,字段与 dsh 插件的 `Config` 一致,缺省取默认值。
  * @returns 已完成工具注册、尚未连接 transport 的 `McpServer`。
@@ -88,11 +115,12 @@ export function createMcpServer(config: Partial<ResolvedConfig> = {}): McpServer
     { name: 'dsh-wechat-mp-search', version: PACKAGE_VERSION },
     {
       instructions:
-        '微信公众号搜狗搜索工具(移植自 weixin_search_mcp,带会话 cookie、限速抖动、反爬重试、页数硬上限四项反爬增强)。请控制调用频率,仅用于学习研究。',
+        '微信公众号搜狗搜索工具:会话预热与跨页复用、请求限速抖动、命中反爬后按指数退避重建会话重试、文章正文缓存。请控制调用频率,仅用于学习研究。',
     },
   )
   registerSearchTools(server, cfg)
   registerArticleTool(server, cfg)
+  registerResolveTool(server, cfg)
   return server
 }
 
