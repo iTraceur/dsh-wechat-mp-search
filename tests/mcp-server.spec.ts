@@ -6,7 +6,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { configFromEnv, createMcpServer, loadConfigFile, parseConfigArg } from '../src/mcp-server.ts'
 import type { ResolvedConfig } from '../src/types.ts'
-import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
+import { ALBUM_URL, FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
 const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 const SEARCH_PAGE_HTML = fixture('search-page.html')
@@ -131,8 +131,7 @@ describe('createMcpServer', () => {
     const res = await client.callTool({
       name: 'get_weixin_album_articles',
       arguments: {
-        album_url:
-          'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793',
+        album_url: ALBUM_URL,
       },
     })
     const parsed = JSON.parse(firstText(res)) as { album_title: string; has_more: boolean; articles: unknown[] }
@@ -150,7 +149,7 @@ describe('createMcpServer', () => {
     const res = await client.callTool({
       name: 'get_weixin_album_articles',
       arguments: {
-        album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y',
+        album_url: ALBUM_URL,
         begin_msgid: '1',
       },
     })
@@ -169,7 +168,7 @@ describe('createMcpServer', () => {
     const res = await client.callTool({
       name: 'get_weixin_album_articles',
       arguments: {
-        album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y',
+        album_url: ALBUM_URL,
         count: 500,
       },
     })

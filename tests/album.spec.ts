@@ -4,12 +4,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_ALBUM_COUNT, doAlbumPage, parseAlbumUrl } from '../src/album.ts'
-import type { AlbumCursor } from '../src/types.ts'
+import type { LooseAlbumCursor } from '../src/album.ts'
 import { resolveConfig } from '../src/sogou.ts'
-import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
+import { ALBUM_URL, FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
-const ALBUM_URL =
-  'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793&scene=21#wechat_redirect'
 const FIXTURE = fixture('album-api.json')
 
 const cfg = resolveConfig({ ...FAST_DELAYS })
@@ -185,7 +183,7 @@ describe('doAlbumPage', () => {
   it('游标对象残留额外属性不会污染请求参数(显式取两键)', async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ body: FIXTURE }))
 
-    const dirty = { begin_msgid: 'm1', begin_itemidx: '2', count: 999, f: 'html', action: 'hack' } as unknown as AlbumCursor
+    const dirty = { begin_msgid: 'm1', begin_itemidx: '2', count: 999, f: 'html', action: 'hack' } as unknown as LooseAlbumCursor
     await doAlbumPage(cfg, ALBUM_URL, dirty)
 
     const u = new URL(fetchMock.mock.calls[0]![0] as string)
@@ -196,5 +194,12 @@ describe('doAlbumPage', () => {
     expect(u.searchParams.get('begin_itemidx')).toBe('2')
     const knownKeys = ['action', '__biz', 'album_id', 'count', 'f', 'begin_msgid', 'begin_itemidx']
     expect([...u.searchParams.keys()].filter(key => !knownKeys.includes(key))).toEqual([])
+  })
+
+  it('游标不成对返回错误说明,不发起请求(成对校验收口于 doAlbumPage)', async () => {
+    const res = await doAlbumPage(cfg, ALBUM_URL, { begin_msgid: '2247484511' })
+
+    expect(res.error).toContain('成对')
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, Config } from '../src/index.ts'
-import { FAST_DELAYS, fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
+import { ALBUM_URL, FAST_DELAYS, fixture, mockResponse, REAL_URL } from './helpers/mock-response.ts'
 
 /**
  * 构造一个只满足 `apply()` 实际用到的接口子集的假 Context。
@@ -138,6 +138,8 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
 <span class="s2">2024-05-01</span>
 `
   const LINK_REDIRECT_HTML = fixture('link-redirect.html')
+  /** album-api.json 在合集用例的 mock 闭包内反复读取,统一提升为此常量。 */
+  const ALBUM_API_JSON = fixture('album-api.json')
 
   beforeEach(() => {
     fetchMock = vi.fn(async (input: string | URL) =>
@@ -191,15 +193,12 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
   describe('get_weixin_album_articles', () => {
     it('合集列表:公开接口无需预热,单次请求返回解析后的文章列表', async () => {
       fetchMock.mockImplementation(async () =>
-        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: ALBUM_API_JSON }),
       )
       const album = getTool('get_weixin_album_articles')
 
       const result = await album.execute(
-        {
-          album_url:
-            'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793',
-        },
+        { album_url: ALBUM_URL },
         exec,
       ) as { album_title: string; has_more: boolean; articles: unknown[] }
 
@@ -214,7 +213,7 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
       const album = getTool('get_weixin_album_articles')
 
       const result = await album.execute(
-        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', begin_msgid: '1' },
+        { album_url: ALBUM_URL, begin_msgid: '1' },
         exec,
       ) as { error?: string }
 
@@ -222,14 +221,14 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
       expect(fetchMock).not.toHaveBeenCalled()
     })
 
-    it('count=0 钳制为下界 1(DSL 无 minimum,下界由工具层保证)', async () => {
+    it('count=0 钳制为下界 1(范围钳制由 doAlbumPage 统一保证)', async () => {
       fetchMock.mockImplementation(async () =>
-        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: ALBUM_API_JSON }),
       )
       const album = getTool('get_weixin_album_articles')
 
       await album.execute(
-        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', count: 0 },
+        { album_url: ALBUM_URL, count: 0 },
         exec,
       )
 
@@ -239,12 +238,12 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
 
     it('count 超上限钳制为 100', async () => {
       fetchMock.mockImplementation(async () =>
-        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: ALBUM_API_JSON }),
       )
       const album = getTool('get_weixin_album_articles')
 
       await album.execute(
-        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', count: 500 },
+        { album_url: ALBUM_URL, count: 500 },
         exec,
       )
 

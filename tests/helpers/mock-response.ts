@@ -16,6 +16,10 @@ export function fixture(name: string): string {
 /** link-redirect.html 跳转页解析出的真实文章链接;各 spec 的「还原成功」断言共用。 */
 export const REAL_URL = 'https://mp.weixin.qq.com/s?__biz=MjM5NDgwNTE1MQ==&mid=22441122&idx=1&sn=abc123def456'
 
+/** album-api.json fixture 对应的合集页链接(真站全噪声形态:scene + #wechat_redirect);合集各 spec 共用。 */
+export const ALBUM_URL =
+  'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793&scene=21#wechat_redirect'
+
 /** 压平各延迟参数为零,让走抖动限速路径的用例保持毫秒级耗时;各 spec 零延迟配置的单点来源。 */
 export const FAST_DELAYS = {
   pageDelayMs: 0,

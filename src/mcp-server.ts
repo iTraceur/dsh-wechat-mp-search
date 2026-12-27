@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { albumError, DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
+import { DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
 import { Config } from './config.js'
 import { DEFAULT_MAX_PAGES, DEFAULT_PAGE, doArticle, doSearch, doSearchAll, MAX_RESOLVE_LINKS, resolveConfig, resolveLinks } from './sogou.js'
 import type { ResolvedConfig } from './types.js'
@@ -81,21 +81,15 @@ function registerAlbumTool(server: McpServer, cfg: ResolvedConfig): void {
         '解析微信合集(专辑)页链接,拉取合集内公众号文章列表:标题、规范永久链接(不过期,可直接用于 get_weixin_article_content)、发布时间、付费标记与翻页游标。接口为微信公开页面数据,无需会话预热。',
       inputSchema: {
         album_url: z.string().describe('微信合集页链接(mp.weixin.qq.com/mp/appmsgalbum 形态,公众号合集页"复制链接"可得)'),
-        // 上限不进 zod(maximum 由下方与 dsh 入口一致的 Math.min 钳制):超限请求截断而非拒参。
-        count: z.number().int().min(1).optional().describe(`单页返回条数,默认 ${DEFAULT_ALBUM_COUNT},上限 ${MAX_ALBUM_COUNT},超出自动截断`),
+        // 范围不进 zod(下界拒参会与 dsh 入口的截断语义分叉):截断由 doAlbumPage 统一钳制。
+        count: z.number().int().optional().describe(`单页返回条数,默认 ${DEFAULT_ALBUM_COUNT},范围 1-${MAX_ALBUM_COUNT},超出自动截断`),
         begin_msgid: z.string().optional().describe('翻页游标:上一页结果 next_cursor.begin_msgid,与 begin_itemidx 成对提供'),
         begin_itemidx: z.string().optional().describe('翻页游标:上一页结果 next_cursor.begin_itemidx,与 begin_msgid 成对提供'),
       },
     },
     async ({ album_url, count, begin_msgid, begin_itemidx }, extra) => {
-      const msgid = begin_msgid || undefined
-      const itemidx = begin_itemidx || undefined
-      if ((msgid === undefined) !== (itemidx === undefined)) {
-        return { content: jsonText(albumError('翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)')) }
-      }
-      const cursor = msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
-      // 与 dsh 入口同一钳制:超限截断而非拒参(见 inputSchema 注释)。
-      const result = await doAlbumPage(cfg, album_url, cursor, Math.min(MAX_ALBUM_COUNT, count ?? DEFAULT_ALBUM_COUNT), extra.signal)
+      // 入参不变量(游标成对、count 范围)由 doAlbumPage 统一收口,两入口零规整。
+      const result = await doAlbumPage(cfg, album_url, { begin_msgid, begin_itemidx }, count, extra.signal)
       return { content: jsonText(result) }
     },
   )

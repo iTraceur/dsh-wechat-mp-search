@@ -137,7 +137,7 @@ function abortReasonOf(signal: AbortSignal): unknown {
  * @param error - 捕获到的任意异常。
  * @returns 非空的失败原因文本。
  */
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error)
   return text.trim() === '' ? '未知错误' : text
 }
@@ -168,6 +168,23 @@ export async function jitterDelay(minMs: number, maxMs: number, signal?: AbortSi
 }
 
 /**
+ * 构造 iweixin 搜索页 URL:搜索请求目标与翻页 Referer 的单一出处,
+ * 端点或参数调整只需改此处(与 {@link SEARCH_URL}),避免模板串手抄失同步。
+ * @param query - 搜索关键词。
+ * @param page - 页码,从 1 开始。
+ * @returns 完整搜索页 URL。
+ */
+function iweixinPageUrl(query: string, page: number): string {
+  const search = new URLSearchParams({
+    tab: 'weixin_vertical',
+    s_from: 'result_up',
+    query,
+    page: String(page),
+  })
+  return `${SEARCH_URL}?${search.toString()}`
+}
+
+/**
  * 搜狗搜索请求头:可配置 User-Agent + 客户端提示 + Fetch Metadata,
  * 补齐现代浏览器导航请求的完整指纹;Referer 模拟真实翻页来源
  * (第 1 页来自首页,后续页来自上一页搜索结果)。
@@ -177,9 +194,7 @@ export async function jitterDelay(minMs: number, maxMs: number, signal?: AbortSi
  * @returns 请求头表。
  */
 function searchHeaders(cfg: ResolvedConfig, query: string, page: number): Record<string, string> {
-  const referer = page <= 1
-    ? HOME_URL
-    : `https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=${encodeURIComponent(query)}&page=${page - 1}`
+  const referer = page <= 1 ? HOME_URL : iweixinPageUrl(query, page - 1)
   return browserHeaders(cfg, referer)
 }
 
@@ -396,16 +411,11 @@ export async function doSearch(
     }
     let res
     try {
-      res = await fetchOnce(SEARCH_URL, {
+      // 2026-12 改版后 iweixin 端点的标准参数(社区抓包验证)由
+      // iweixinPageUrl 单源构造;page 保留以兼容聚合翻页语义,搜狗单页即
+      // 全部结果时忽略该参数。
+      res = await fetchOnce(iweixinPageUrl(query, page), {
         headers: searchHeaders(cfg, query, page),
-        params: {
-          // 2026-12 改版后 iweixin 端点的标准参数(社区抓包验证);
-          // page 保留以兼容聚合翻页语义,搜狗单页即全部结果时忽略该参数。
-          tab: 'weixin_vertical',
-          s_from: 'result_up',
-          query,
-          page,
-        },
         timeoutMs: cfg.requestTimeoutMs,
         maxBodyBytes: cfg.maxOutputBytes,
         signal,

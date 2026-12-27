@@ -10,30 +10,26 @@
  */
 
 import { fetchOnce } from './http.js'
+import { errorText } from './sogou.js'
 import type { AlbumArticle, AlbumCursor, AlbumPageResult, ResolvedConfig } from './types.js'
 
 /** 单页文章条数默认值。 */
 export const DEFAULT_ALBUM_COUNT = 20
 
-/** 单页文章条数硬上限;接口本身不设上限,dsh/MCP 两形态的工具层共用此钳制。 */
+/** 单页文章条数硬上限;与下界 1 及默认值一起由 {@link doAlbumPage} 统一钳制,dsh/MCP 两形态共用。 */
 export const MAX_ALBUM_COUNT = 100
 
 /** 合集接口路径;仅接受挂在该路径下的页面链接作为入口。 */
 const ALBUM_PATH = '/mp/appmsgalbum'
 
-/** 构造一个空骨架结果,错误路径共用,保证字段完整。 */
-function emptyResult(): AlbumPageResult {
-  return { album_title: '', account: '', description: '', article_count: 0, articles: [], has_more: false }
-}
-
 /**
  * 构造失败结果(空骨架 + 失败原因):`AlbumPageResult` 失败形状的唯一定义点,
- * 本模块错误路径与 dsh/MCP 两入口共用,新增结果字段只需改 `emptyResult` 一处。
+ * 本模块全部错误路径共用;新增结果字段时需与本函数及成功路径字面量同步。
  * @param error - 失败原因。
  * @returns `error` 非空、文章列表为空的完整结果。
  */
-export function albumError(error: string): AlbumPageResult {
-  return { ...emptyResult(), error }
+function albumError(error: string): AlbumPageResult {
+  return { album_title: '', account: '', description: '', article_count: 0, articles: [], has_more: false, error }
 }
 
 /** 运行时对象判定:排除 null 与原始值,`JSON.parse` 结果的结构收窄共用。 */
@@ -112,24 +108,46 @@ function toAlbumArticle(raw: RawAlbumArticle): AlbumArticle {
   }
 }
 
+/** 入口层传入的松散翻页游标:两键皆可缺省,归一与成对校验由 {@link doAlbumPage} 完成。 */
+export interface LooseAlbumCursor {
+  begin_msgid?: string
+  begin_itemidx?: string
+}
+
+/** 游标不成对的失败文案。 */
+const CURSOR_PAIR_ERROR = '翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)'
+
 /**
  * 拉取一页合集文章列表。
  * 请求直指 mp.weixin.qq.com 公开接口:不携带、也不收集会话 cookie(该域不在
  * cookie 白名单),无需会话预热;失败语义见模块注释。
+ * 入参不变量在本函数统一收口(dsh/MCP 两入口零规整,与 doSearchAll 在核心层
+ * 钳 maxPages 同一先例):游标空串归一与成对校验、count 默认值与
+ * `[1, {@link MAX_ALBUM_COUNT}]` 范围钳制。
  * @param cfg - 已解析默认值的插件配置(仅取 UA、超时与响应体上限)。
  * @param albumUrl - 微信合集页链接(自动解析 `__biz`/`album_id`)。
- * @param cursor - 翻页游标,取上一页结果 `next_cursor` 原样传入;缺省取第一页。
- * @param count - 单页条数,默认 {@link DEFAULT_ALBUM_COUNT}。
+ * @param cursor - 上一页结果 `next_cursor`(或含两键的松散对象);缺省取第一页。
+ * @param count - 单页条数;缺省 {@link DEFAULT_ALBUM_COUNT},钳制到 [1, 100]。
  * @param signal - 可选取消信号。
  * @returns 单页结果;失败时 `error` 非空且文章列表为空。
  */
 export async function doAlbumPage(
   cfg: ResolvedConfig,
   albumUrl: string,
-  cursor?: AlbumCursor,
-  count: number = DEFAULT_ALBUM_COUNT,
+  cursor?: LooseAlbumCursor,
+  count?: number,
   signal?: AbortSignal,
 ): Promise<AlbumPageResult> {
+  // 游标归一:空串与缺省等价,两键必须成对才生效,不成对即失败且不发起请求。
+  const msgid = cursor?.begin_msgid || undefined
+  const itemidx = cursor?.begin_itemidx || undefined
+  if ((msgid === undefined) !== (itemidx === undefined)) {
+    return albumError(CURSOR_PAIR_ERROR)
+  }
+  const pageCursor: AlbumCursor | undefined =
+    msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
+  const pageCount = Math.min(MAX_ALBUM_COUNT, Math.max(1, count ?? DEFAULT_ALBUM_COUNT))
+
   let biz: string
   let albumId: string
   try {
@@ -137,7 +155,7 @@ export async function doAlbumPage(
     biz = parsed.biz
     albumId = parsed.albumId
   } catch (err) {
-    return albumError(err instanceof Error ? err.message : String(err))
+    return albumError(errorText(err))
   }
 
   let status: number
@@ -153,13 +171,13 @@ export async function doAlbumPage(
         action: 'getalbum',
         __biz: biz,
         album_id: albumId,
-        count,
+        count: pageCount,
         f: 'json',
         // 显式取两键而非整对象展开:直接调用场景下游标可能残留额外属性,
         // 展开会覆盖 count/f 等固定参数或向请求注入未知参数。
-        ...(cursor === undefined
+        ...(pageCursor === undefined
           ? {}
-          : { begin_msgid: cursor.begin_msgid, begin_itemidx: cursor.begin_itemidx }),
+          : { begin_msgid: pageCursor.begin_msgid, begin_itemidx: pageCursor.begin_itemidx }),
       },
       timeoutMs: cfg.requestTimeoutMs,
       maxBodyBytes: cfg.maxOutputBytes,
@@ -168,8 +186,7 @@ export async function doAlbumPage(
     status = res.status
     body = res.body
   } catch (err) {
-    const text = err instanceof Error ? err.message : String(err)
-    return albumError(`合集接口请求失败: ${text}`)
+    return albumError(`合集接口请求失败: ${errorText(err)}`)
   }
 
   if (status !== 200) {

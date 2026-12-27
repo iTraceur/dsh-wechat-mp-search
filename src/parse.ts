@@ -77,18 +77,33 @@ export function stripTags(html: string): string {
  * @param finalUrl - 跟随跳转后的最终 URL。
  * @returns 是否命中反爬拦截。
  */
-export function isAntiSpider(body: string, finalUrl: string): boolean {
-  if (/antispider/i.test(finalUrl)) return true
+/** URL 侧拦截特征:命中任一即判拦截,不再检查正页特征。 */
+const BLOCKED_URL_PATTERNS: ReadonlyArray<RegExp> = [
+  /antispider/i,
   // 2026-12 元宝验证码形态:拦截链最终落在搜狗 /captcha 或 so.qq.com/captcha,
   // URL 常携带 antip= 风控参数——旧 antispider 判定覆盖不到。
-  if (/sogou\.com\/captcha|so\.qq\.com\/captcha|[?&]antip=/i.test(finalUrl)) return true
-  if (/anti\.min\.css|seccoderight/i.test(body)) return true
+  /sogou\.com\/captcha|so\.qq\.com\/captcha|[?&]antip=/i,
+]
+
+/** 响应体侧强拦截特征:拦截页结构指纹,命中即判拦截。 */
+const BLOCKED_BODY_PATTERNS: ReadonlyArray<RegExp> = [
+  /anti\.min\.css|seccoderight/i,
+]
+
+/** 响应体侧弱拦截特征:文案级信号,仅在无任何正页特征反证时兜底判拦截。 */
+const WEAK_BODY_PATTERNS: ReadonlyArray<RegExp> = [
+  /seccode/i,
+  /请输入验证码|您的访问出错了|访问过于频繁/,
+]
+
+export function isAntiSpider(body: string, finalUrl: string): boolean {
+  if (BLOCKED_URL_PATTERNS.some(pattern => pattern.test(finalUrl))) return true
+  if (BLOCKED_BODY_PATTERNS.some(pattern => pattern.test(body))) return true
   if (TITLE_ID_RE.test(body)) return false
   if (IWEIXIN_CARD_RE.test(body)) return false
   // 无任何正页特征且响应体为空:搜狗软拒绝形态(200 + 空体),按拦截退避重试。
   if (body.trim() === '') return true
-  return /seccode/i.test(body)
-    || /请输入验证码|您的访问出错了|访问过于频繁/.test(body)
+  return WEAK_BODY_PATTERNS.some(pattern => pattern.test(body))
 }
 
 const TITLE_ANCHOR_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi

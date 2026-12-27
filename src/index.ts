@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { albumError, DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
+import { DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
 import {
   DEFAULT_MAX_PAGES,
   DEFAULT_PAGE,
@@ -184,23 +184,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     description: '解析微信合集(专辑)页链接,拉取合集内公众号文章列表:标题、规范永久链接(不过期,可直接用于 get_weixin_article_content)、发布时间、付费标记与翻页游标。接口为微信公开页面数据,无需会话预热。',
     parameters: {
       album_url: { type: 'string', required: true, description: '微信合集页链接(mp.weixin.qq.com/mp/appmsgalbum 形态,公众号合集页"复制链接"可得)。' },
-      // dsh-tools 参数 DSL 不支持 maximum 关键字,单页条数上限由下方 Math.min 钳制保证。
-      count: { type: 'integer', description: `单页返回条数,默认 ${DEFAULT_ALBUM_COUNT},上限 ${MAX_ALBUM_COUNT}。` },
+      // dsh-tools 参数 DSL 不支持 minimum/maximum 关键字,范围钳制由 doAlbumPage 统一保证。
+      count: { type: 'integer', description: `单页返回条数,默认 ${DEFAULT_ALBUM_COUNT},范围 1-${MAX_ALBUM_COUNT},超出自动截断。` },
       begin_msgid: { type: 'string', description: '翻页游标:上一页结果 next_cursor.begin_msgid,与 begin_itemidx 成对提供。' },
       begin_itemidx: { type: 'string', description: '翻页游标:上一页结果 next_cursor.begin_itemidx,与 begin_msgid 成对提供。' },
     },
     output: jsonOutput(ALBUM_PAGE_OUTPUT_SCHEMA),
     async execute(args, exec) {
-      const msgid = args.begin_msgid || undefined
-      const itemidx = args.begin_itemidx || undefined
-      if ((msgid === undefined) !== (itemidx === undefined)) {
-        return albumError('翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)')
-      }
-      // dsh-tools 的 integer 校验在参数边界挡下非整数(NaN/Infinity/小数);
-      // DSL 无 minimum/maximum 关键字,范围钳制由此处保证。
-      const count = Math.min(MAX_ALBUM_COUNT, Math.max(1, args.count ?? DEFAULT_ALBUM_COUNT))
-      const cursor = msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
-      return await doAlbumPage(cfg, args.album_url, cursor, count, exec.signal)
+      // 入参不变量(游标成对、count 范围)由 doAlbumPage 统一收口,两入口零规整。
+      return await doAlbumPage(
+        cfg,
+        args.album_url,
+        { begin_msgid: args.begin_msgid, begin_itemidx: args.begin_itemidx },
+        args.count,
+        exec.signal,
+      )
     },
   }))
 
