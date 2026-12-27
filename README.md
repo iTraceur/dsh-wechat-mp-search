@@ -5,7 +5,7 @@
 
 [deepseek-harness (dsh)](https://github.com/deepseek-ai/deepseek-harness) 插件，同时提供同构的 **MCP server** 入口：零配置抓取搜狗微信搜索（weixin.sogou.com），用于检索微信公众号文章并抓取正文。
 
-两种分发形态共享同一套核心逻辑（`src/sogou.ts`），工具名、参数与返回字段完全一致：
+两种分发形态共享同一套核心逻辑（`src/sogou.ts` 搜狗搜索链路、`src/album.ts` 微信合集公开接口），工具名、参数与返回字段完全一致：
 
 - **dsh 插件**（`src/index.ts`）：进程内 Cordis 插件，随宿主 dsh 运行时加载；
 - **MCP server**（`src/mcp-server.ts`）：标准 Model Context Protocol stdio server，供 Claude Code、Cursor、Codex 等任意 MCP 客户端使用。
@@ -16,16 +16,19 @@
 | ---------------------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
 | `weixin_search`              | `query: string`（必填）、`page?: number`（默认 1）、`resolve_urls?: boolean`（默认 true） | 搜索单页结果，返回 `{ results, blocked, retry_after_seconds?, error?, single_page? }`。搜狗改版后单页即全部结果（`single_page: true`）。 |
 | `weixin_search_all`          | `query: string`（必填）、`max_pages?: number`（默认 10）、`resolve_urls?: boolean`（默认 true） | 聚合搜索结果，直到达到页数上限、空页、命中反爬拦截或某页出错；`max_pages` 会被插件配置的硬上限（`maxPages`）截断。搜狗改版后首页即全部结果，本工具在首页后自动停止。 |
+| `get_weixin_album_articles`  | `album_url: string`（必填）、`count?: number`（默认 20，上限 100）、`begin_msgid?`/`begin_itemidx?`（翻页游标，成对提供） | 拉取微信合集（专辑）内的公众号文章列表：标题、规范永久链接、发布时间、付费标记与翻页游标。走微信公开接口，无需会话预热，链接不过期；失败时返回 `{ error: "..." }`。 |
 | `get_weixin_article_content` | `real_url: string`（必填）、`referer?: string`           | 抓取文章正文纯文本；失败时返回 `获取文章内容失败: ...` 字符串而非抛异常。同链接重复抓取命中 LRU 缓存。 |
 | `resolve_weixin_links`       | `links: string[]`（必填，最多 50 条）                    | 批量还原搜狗跳转链接为真实链接；微信直链（`mp.weixin.qq.com`）输入原样透传。返回 `{ results: [{ link, real_url }] }`；适合对 `resolve_urls: false` 的搜索结果按需补齐。 |
 
 `weixin_search`/`weixin_search_all` 返回的每条结果字段：`title`、`link`（文章链接：搜狗改版后为微信签名直链，与 `real_url` 相同；旧结构为搜狗跳转链接）、`real_url`（微信公众号真实链接，新结构下与 `link` 相同；旧结构在 `resolve_urls` 为 false 或解析失败时为空串）、`account`（公众号名称，缺失为空串）、`snippet`（结果摘要，缺失为空串）、`publish_time`（取自该条结果所属的结果块，缺失为空串）、`page`。顶层另有 `single_page`（改版后新结构下为 `true`：首页即全部结果，无需翻页）。`blocked` 为 true 时附带 `retry_after_seconds`（按退避策略估算的建议等待秒数）。
 
+`get_weixin_album_articles` 返回 `{ album_title, account, description, article_count, articles, has_more, next_cursor?, error? }`；`articles[]` 每条为 `{ title, url, create_time, msgid, itemidx, is_pay_subscribe }`，其中 `url` 为规范永久链接（`__biz&mid&idx&sn` 形态，不过期），可直接交给 `get_weixin_article_content` 抓取正文，不受搜狗签名直链短时效影响。`has_more` 为 true 时，把上一页 `next_cursor` 的 `begin_msgid`/`begin_itemidx` 成对传入下一页调用即可翻页（合集按时间从新到旧排列）。`album_url` 需为公众号合集页链接（浏览器合集页"复制链接"所得的 `mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=...&album_id=...` 形态）；合集 id 无法通过搜索自动发现，只能由调用方提供。
+
 `resolve_urls: false` 可跳过逐条解析（每条约 0.2-0.6s），大幅缩短多页聚合耗时；事后用 `resolve_weixin_links` 对需要的条目单独还原。搜狗改版后结果已是直链，该参数在新结构下无实际作用（no-op），仅为兼容保留。
 
 ## 搜狗 2026-12 整站改版适配
 
-搜狗微信搜索已于 2026-12 整站改版（`weixin.sogou.com/weixin` 302 跳转至 `www.sogou.com/iweixin`，旧版 `news-list` 等结构锚点全部消失），本插件已适配新结构（`result-card` 结果卡）：
+搜狗微信搜索已于 2026-12 整站改版（`weixin.sogou.com/weixin` 302 跳转至 `www.sogou.com/iweixin`，旧版 `news-list` 等结构锚点全部消失），本插件已适配新结构（`result-card` 结果卡），且搜索入口已直指 `www.sogou.com/iweixin` 端点（不再依赖旧端点的 302 跳转）：
 
 - **直链结果**：结果卡直接携带 `mp.weixin.qq.com` 签名直链，`link` 与 `real_url` 相同，无需逐条解析跳转页；`single_page: true` 表示首页即全部结果（实测约 50 条，搜狗已忽略 `page` 参数，翻页返回相同内容）。检测到旧结构时自动回退旧解析路径，两套逻辑按页面结构分流。
 - **直链短时效**：签名直链通常数分钟内过期，拿到结果后请尽快用 `get_weixin_article_content` 消费；过期（"参数错误"提示页，返回重新搜索指引）或微信要求环境验证（`appmsgcaptcha` / "当前环境异常" / `secitptpage/verify.html` 拦截页）时，工具返回说明文案而不重试——合规边界内不做任何绕过，请改在浏览器中打开该链接完成验证。普通形态的文章链接（`https://mp.weixin.qq.com/s?__biz=...`，如从微信客户端复制）不受影响。
@@ -36,12 +39,12 @@
 本插件进行了以下反爬增强，均可通过插件配置调整：
 
 1. **会话预热与跨页复用**：发起搜索前先请求一次搜狗首页建立会话；整个聚合过程（`weixin_search_all`）跨页共享同一会话，而非每页弃旧建新——频繁更换会话本身就是机器人特征，也省去每页一次首页请求。
-2. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给 `weixin.sogou.com`，也只从该域采集。
+2. **会话级 cookie jar**：同一次搜索会话内（一次 `weixin_search` 调用及其后续链接解析请求）共享并累积 `Set-Cookie`，使后续请求携带前序请求获得的 cookie。cookie 只发给搜狗自家域（`weixin.sogou.com` 与搜索入口所在的 `www.sogou.com`，二者同属 `.sogou.com` 会话体系），也只从这两个域采集。
 3. **浏览器指纹头**：搜索、预热、链接解析与文章页请求携带与内置默认 UA（近期 Chrome/Edge 版本，随发版更新）配套的 `sec-ch-ua`、`Sec-Fetch-*`、`Upgrade-Insecure-Requests` 等现代浏览器必带头；翻页 `Referer` 与真实浏览器一致（第 1 页来自搜狗首页，后续页来自上一页搜索结果）。`userAgent` 被自定义时插件整体省略 `sec-ch-ua` 系列指纹头（版本无从对齐，不发矛盾指纹），`Sec-Fetch-*` 等仍保留。
 4. **请求间限速抖动**：链接解析之间使用 `linkDelayMs` + `[0, linkDelayJitterMs)` 随机抖动延迟；`weixin_search_all` 翻页之间使用 `pageDelayMs` + `[0, pageDelayJitterMs)` 随机抖动延迟。
-5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征，含 200 + 空响应体的软拒绝形态），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
+5. **指数退避反爬重试**：命中反爬验证（响应体或跳转后 URL 出现反爬特征，含 200 + 空响应体的软拒绝形态；2026-12 元宝验证码升级后的拦截形态——跳转落点 `sogou.com/captcha`、`so.qq.com/captcha`、URL `antip=` 风控参数与 `seccoderight` 结构指纹——同在此列），或返回 `403`/`429`/`503` 这类拒绝/限流状态码时，按 `retryDelayMs` 指数退避并重建全新会话（全新 cookie jar）重试，最多 `maxSearchAttempts` 次（默认 3）；仍失败才判定为 `blocked: true`，并按同一退避策略给出 `retry_after_seconds` 估算。`get_weixin_article_content` 命中 429 时优先按响应的 `Retry-After` 头等待后重试。
 6. **`max_pages` 硬上限**：`weixin_search_all` 的 `max_pages` 参数无法突破插件配置项 `maxPages`（默认 30）。
-7. **文章正文 LRU 缓存**：同链接重复抓取直接命中缓存（`articleCacheCapacity`，默认 32，0 禁用）。缓存没有过期时间——公众号文章发布后基本不变；如需强制刷新，重启进程或临时将容量设为 0。
+7. **文章正文 LRU 缓存**：同链接重复抓取直接命中缓存（`articleCacheCapacity`，默认 32，0 禁用）。缓存没有过期时间——公众号文章发布后基本不变；如需强制刷新，重启进程或临时将容量设为 0。缓存按链接精确匹配，有效期边界：搜狗签名直链数分钟即过期且每次搜索重新生成，不会误命中失效链接；合集接口返回的规范永久链接（`__biz&mid&idx&sn`）跨调用稳定，缓存命中可靠。
 8. **UA 可配置（应对 UA 黑名单）**：搜狗会拉黑过期版本或被广泛复制的 UA 串（0.1.x 内置 UA 即因此被整站 302 拦截，见 issue #1）。默认 UA 为发版时点的近期 Chrome/Edge 版本，随发版滚动更新；升级后仍遇整站 `blocked: true` 时，优先尝试将 `userAgent` 配置为本机真实浏览器 UA。
 
 跳转由本插件手动跟随（上限 5 跳）而非交给 fetch 的 `redirect: 'follow'`：跨域跳转目标因此拿不到会话 cookie，其下发的 `Set-Cookie` 也不会被收进 jar。这两点是代码里的显式约束，而不是依赖运行时的隐式行为——`follow` 只暴露最终响应的 `Set-Cookie`，而中间跳转响应上的会被丢弃；jar 又是扁平的 name→value、不区分 domain，混入第三方域的 cookie 后会被随后的搜狗域请求一起发回。
@@ -63,7 +66,7 @@
 | `requestTimeoutMs`                  | `15000`         | 单次 HTTP 请求超时（毫秒）。                                 |
 | `maxOutputBytes`                    | `8000000`       | 响应体最大字节数；流式读取达到上限即停止下载并按字符边界截断。 |
 | `linkDelayMs` / `linkDelayJitterMs` | `200` / `400`   | 链接解析之间的最小延迟与随机抖动上限。                       |
-| `pageDelayMs` / `pageDelayJitterMs` | `1000` / `1000` | 翻页之间的最小延迟与随机抖动上限。                           |
+| `pageDelayMs` / `pageDelayJitterMs` | `3000` / `1000` | 翻页之间的最小延迟与随机抖动上限（2026-12 元宝验证码升级后对齐社区实测 3s 基线）。 |
 | `retryDelayMs`                      | `2500`          | 指数退避的基准延迟（毫秒）：第 n 次重试前约等待 `retryDelayMs × 2^(n-1)`。 |
 | `maxSearchAttempts`                 | `3`             | 单次搜索命中反爬后的最大尝试次数（含首次）。                 |
 | `userAgent`                         | 内置默认 UA（近期 Chrome/Edge，随发版更新） | 搜狗请求使用的 User-Agent；空串回退内置默认值。              |
@@ -174,7 +177,7 @@ MCP 入口默认零配置运行，各反爬参数使用上文默认值；需要�
 | `WECHAT_MP_SEARCH_MAX_OUTPUT_BYTES` | `maxOutputBytes` | 8000000 |
 | `WECHAT_MP_SEARCH_LINK_DELAY_MS` | `linkDelayMs` | 200 |
 | `WECHAT_MP_SEARCH_LINK_DELAY_JITTER_MS` | `linkDelayJitterMs` | 400 |
-| `WECHAT_MP_SEARCH_PAGE_DELAY_MS` | `pageDelayMs` | 1000 |
+| `WECHAT_MP_SEARCH_PAGE_DELAY_MS` | `pageDelayMs` | 3000 |
 | `WECHAT_MP_SEARCH_PAGE_DELAY_JITTER_MS` | `pageDelayJitterMs` | 1000 |
 | `WECHAT_MP_SEARCH_RETRY_DELAY_MS` | `retryDelayMs` | 2500 |
 | `WECHAT_MP_SEARCH_MAX_SEARCH_ATTEMPTS` | `maxSearchAttempts` | 3 |

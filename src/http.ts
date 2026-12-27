@@ -107,7 +107,10 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
 }
 
 /** 允许携带会话 cookie 的 host 白名单。jar 不区分 domain/path,故在此统一收口。 */
-const COOKIE_HOSTS: ReadonlySet<string> = new Set(['weixin.sogou.com'])
+// 2026-12 改版后搜索入口迁至 www.sogou.com/iweixin,与 weixin.sogou.com
+// 同属搜狗会话体系(SNUID/SUV 按 .sogou.com 域共享),一并纳入白名单;
+// 两域均为搜狗自家域,不引入第三方可信域扩张。
+const COOKIE_HOSTS: ReadonlySet<string> = new Set(['weixin.sogou.com', 'www.sogou.com'])
 /** 单次请求最多跟随的跳转次数。 */
 const MAX_REDIRECTS = 5
 

@@ -1,0 +1,47 @@
+{
+  "base_resp": { "exportkey_token": "", "ret": 0 },
+  "getalbum_resp": {
+    "article_list": [
+      {
+        "cover_img_1_1": "https://mmbiz.qpic.cn/mmbiz_jpg/sample1/300",
+        "create_time": "1778801400",
+        "is_pay_subscribe": "0",
+        "item_show_type": "0",
+        "itemidx": "1",
+        "key": "3245575796_2247484583_1",
+        "msgid": "2247484583",
+        "title": "11天，21章，我把一本书变成了可复用的AI工作流",
+        "url": "http://mp.weixin.qq.com/s?__biz=MzI0NTU3NTc5Ng==&mid=2247484583&idx=1&sn=9c446e6b0cf53799210b9cb0ed80a372&chksm=e94d3dbcde3ab4aacc075f91fe88bfe2cc830809b703d9aecd49968d36f042e94611b78846b9#rd"
+      },
+      {
+        "cover_img_1_1": "https://mmbiz.qpic.cn/mmbiz_jpg/sample2/300",
+        "create_time": "1778715000",
+        "is_pay_subscribe": "0",
+        "item_show_type": "0",
+        "itemidx": "1",
+        "key": "3245575796_2247484516_1",
+        "msgid": "2247484516",
+        "title": "智能体设计模式-第二十一章：探索与发现",
+        "url": "http://mp.weixin.qq.com/s?__biz=MzI0NTU3NTc5Ng==&mid=2247484516&idx=1&sn=a7f026c38d4fd9b4d3061d6cfd0ee1bc&chksm=e94d3d7fde3ab4696b3b71649a183456066f251af46e34cf48e5dab50473bfcc498e564b49a5#rd"
+      },
+      {
+        "cover_img_1_1": "https://mmbiz.qpic.cn/mmbiz_jpg/sample3/300",
+        "create_time": "1778628600",
+        "is_pay_subscribe": "1",
+        "item_show_type": "0",
+        "itemidx": "1",
+        "key": "3245575796_2247484511_1",
+        "msgid": "2247484511",
+        "title": "智能体设计模式-第二十章：先做什么后做什么",
+        "url": "http://mp.weixin.qq.com/s?__biz=MzI0NTU3NTc5Ng==&mid=2247484511&idx=1&sn=1acca3120a5e8cecccf90106905ec134&chksm=e94d3d44de3ab452b0c1c2434e4967d2a3e20fccd1798596b34a787307cb71ca08f3a7a2dbb5#rd"
+      }
+    ],
+    "base_info": {
+      "article_count": "22",
+      "description": "智能体设计模式，构建智能系统的实战指南。",
+      "nickname": "SlowGrowth.慢速生长",
+      "title": "智能体设计模式"
+    },
+    "continue_flag": "1"
+  }
+}

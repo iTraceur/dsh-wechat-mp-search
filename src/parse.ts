@@ -79,7 +79,10 @@ export function stripTags(html: string): string {
  */
 export function isAntiSpider(body: string, finalUrl: string): boolean {
   if (/antispider/i.test(finalUrl)) return true
-  if (/anti\.min\.css/i.test(body)) return true
+  // 2026-12 元宝验证码形态:拦截链最终落在搜狗 /captcha 或 so.qq.com/captcha,
+  // URL 常携带 antip= 风控参数——旧 antispider 判定覆盖不到。
+  if (/sogou\.com\/captcha|so\.qq\.com\/captcha|[?&]antip=/i.test(finalUrl)) return true
+  if (/anti\.min\.css|seccoderight/i.test(body)) return true
   if (TITLE_ID_RE.test(body)) return false
   if (IWEIXIN_CARD_RE.test(body)) return false
   // 无任何正页特征且响应体为空:搜狗软拒绝形态(200 + 空体),按拦截退避重试。

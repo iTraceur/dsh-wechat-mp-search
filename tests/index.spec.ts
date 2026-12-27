@@ -31,16 +31,16 @@ function getTool(name: string, config: Config = {}): ToolDefinition {
 }
 
 describe('apply', () => {
-  it('注册 4 个工具,名称与参数字段名和原 Python MCP 保持一致', () => {
+  it('注册 5 个工具,名称与参数字段名和原 Python MCP 保持一致', () => {
     const { ctx, register } = createFakeContext()
 
     expect(() => { apply(ctx, {}) }).not.toThrow()
 
-    expect(register).toHaveBeenCalledTimes(4)
+    expect(register).toHaveBeenCalledTimes(5)
     const definitions = register.mock.calls.map(call => call[0] as ToolDefinition)
     const byName = new Map(definitions.map(def => [def.name, def]))
 
-    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content', 'resolve_weixin_links'])
+    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_album_articles', 'get_weixin_article_content', 'resolve_weixin_links'])
 
     const search = byName.get('weixin_search')
     expect(search?.parameters).toMatchObject({
@@ -60,6 +60,18 @@ describe('apply', () => {
         max_pages: expect.objectContaining({ type: 'integer' }),
       },
       required: ['query'],
+    })
+
+    const album = byName.get('get_weixin_album_articles')
+    expect(album?.parameters).toMatchObject({
+      type: 'object',
+      properties: {
+        album_url: expect.objectContaining({ type: 'string' }),
+        count: expect.objectContaining({ type: 'integer' }),
+        begin_msgid: expect.objectContaining({ type: 'string' }),
+        begin_itemidx: expect.objectContaining({ type: 'string' }),
+      },
+      required: ['album_url'],
     })
 
     const article = byName.get('get_weixin_article_content')
@@ -173,6 +185,41 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
       expect(result.results[1]?.real_url).not.toBe('')
       // 1 次预热 + 仅 1 次合法链接的解析。
       expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  describe('get_weixin_album_articles', () => {
+    it('合集列表:公开接口无需预热,单次请求返回解析后的文章列表', async () => {
+      fetchMock.mockImplementation(async () =>
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+      )
+      const album = getTool('get_weixin_album_articles')
+
+      const result = await album.execute(
+        {
+          album_url:
+            'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793',
+        },
+        exec,
+      ) as { album_title: string; has_more: boolean; articles: unknown[] }
+
+      expect(result.album_title).toBe('智能体设计模式')
+      expect(result.has_more).toBe(true)
+      expect(result.articles).toHaveLength(3)
+      // 合集接口匿名公开,无会话预热,仅 1 次请求。
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('翻页游标不成对返回错误说明,不发起请求', async () => {
+      const album = getTool('get_weixin_album_articles')
+
+      const result = await album.execute(
+        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', begin_msgid: '1' },
+        exec,
+      ) as { error?: string }
+
+      expect(result.error).toContain('成对')
+      expect(fetchMock).not.toHaveBeenCalled()
     })
   })
 

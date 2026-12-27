@@ -21,7 +21,8 @@ const BROWSER_MAJOR_VERSION = 142
  */
 export const DEFAULT_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${BROWSER_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${BROWSER_MAJOR_VERSION}.0.0.0`
 
-const SEARCH_URL = 'https://weixin.sogou.com/weixin'
+/** 搜狗微信垂搜入口。2026-12 整站改版后直指 iweixin 端点,不再依赖旧端点 302 跳转。 */
+const SEARCH_URL = 'https://www.sogou.com/iweixin'
 const HOME_URL = 'https://weixin.sogou.com/'
 const ARTICLE_URL_PREFIX = 'https://mp.weixin.qq.com/'
 
@@ -73,7 +74,8 @@ export const DEFAULT_CONFIG: ResolvedConfig = {
   maxOutputBytes: 8_000_000,
   linkDelayMs: 200,
   linkDelayJitterMs: 400,
-  pageDelayMs: 1000,
+  // 2026-12 元宝验证码升级后社区实测 3s 是稳定基线,默认对齐以降低拦截概率。
+  pageDelayMs: 3000,
   pageDelayJitterMs: 1000,
   retryDelayMs: 2500,
   maxSearchAttempts: 3,
@@ -177,7 +179,7 @@ export async function jitterDelay(minMs: number, maxMs: number, signal?: AbortSi
 function searchHeaders(cfg: ResolvedConfig, query: string, page: number): Record<string, string> {
   const referer = page <= 1
     ? HOME_URL
-    : `https://weixin.sogou.com/weixin?type=2&s_from=input&query=${encodeURIComponent(query)}&ie=utf8&page=${page - 1}`
+    : `https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=${encodeURIComponent(query)}&page=${page - 1}`
   return browserHeaders(cfg, referer)
 }
 
@@ -397,13 +399,12 @@ export async function doSearch(
       res = await fetchOnce(SEARCH_URL, {
         headers: searchHeaders(cfg, query, page),
         params: {
-          type: 2,
-          s_from: 'input',
+          // 2026-12 改版后 iweixin 端点的标准参数(社区抓包验证);
+          // page 保留以兼容聚合翻页语义,搜狗单页即全部结果时忽略该参数。
+          tab: 'weixin_vertical',
+          s_from: 'result_up',
           query,
-          ie: 'utf8',
           page,
-          _sug_: 'n',
-          _sug_type_: '',
         },
         timeoutMs: cfg.requestTimeoutMs,
         maxBodyBytes: cfg.maxOutputBytes,

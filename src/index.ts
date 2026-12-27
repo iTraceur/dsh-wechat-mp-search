@@ -1,13 +1,14 @@
 /**
  * deepseek-harness (dsh) 插件:零配置抓取搜狗微信搜索(weixin.sogou.com),
- * 提供 `weixin_search`/`weixin_search_all`/`get_weixin_article_content`/`resolve_weixin_links`
- * 四个工具，用于检索微信公众号文章、抓取正文并按需还原真实链接。
+ * 提供 `weixin_search`/`weixin_search_all`/`get_weixin_album_articles`/`get_weixin_article_content`/`resolve_weixin_links`
+ * 五个工具，用于检索微信公众号文章、拉取合集文章列表、抓取正文并按需还原真实链接。
  * @module dsh-wechat-mp-search
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import { DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
 import {
   DEFAULT_MAX_PAGES,
   DEFAULT_PAGE,
@@ -78,6 +79,44 @@ const RESOLVE_LINKS_OUTPUT_SCHEMA = {
   },
 } as const
 
+/** 合集单条文章的输出 JSON Schema。 */
+const ALBUM_ARTICLE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', required: true, description: '文章标题。' },
+    url: { type: 'string', required: true, description: '规范永久链接(__biz&mid&idx&sn 形态,不过期),可直接用于 get_weixin_article_content。' },
+    create_time: { type: 'string', required: true, description: '发布时间 ISO 8601;缺失为空串。' },
+    msgid: { type: 'string', required: true, description: '消息 id;翻页游标字段之一。' },
+    itemidx: { type: 'string', required: true, description: '条目序号;翻页游标字段之一。' },
+    is_pay_subscribe: { type: 'boolean', required: true, description: '是否付费订阅文章。' },
+  },
+} as const
+
+/** `get_weixin_album_articles` 的输出 JSON Schema。 */
+const ALBUM_PAGE_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    album_title: { type: 'string', required: true, description: '合集标题;缺失为空串。' },
+    account: { type: 'string', required: true, description: '公众号名称;缺失为空串。' },
+    description: { type: 'string', required: true, description: '合集描述;缺失为空串。' },
+    article_count: { type: 'number', required: true, description: '合集文章总数。' },
+    articles: { type: 'array', required: true, items: ALBUM_ARTICLE_SCHEMA, description: '本页文章列表(从新到旧);error 非空时必为空数组。' },
+    has_more: { type: 'boolean', required: true, description: '是否还有下一页。' },
+    next_cursor: {
+      type: 'object',
+      additionalProperties: false,
+      description: '翻页游标;has_more 为 true 且末条字段完整时提供,成对传入下一页调用的 begin_msgid/begin_itemidx。',
+      properties: {
+        begin_msgid: { type: 'string', required: true, description: '游标:末条消息 id。' },
+        begin_itemidx: { type: 'string', required: true, description: '游标:末条条目序号。' },
+      },
+    },
+    error: { type: 'string', description: '失败原因(非法链接、非 200、非 JSON、接口错误码);调用正常完成时省略。' },
+  },
+} as const
+
 /**
  * 声明一个规范输出为紧凑 JSON 文本的工具输出定义。
  * @param schema - 工具输出的规范值 schema。
@@ -137,6 +176,37 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonOutput(SEARCH_PAGE_OUTPUT_SCHEMA),
     async execute(args, exec) {
       return await doSearchAll(cfg, args.query, args.max_pages ?? DEFAULT_MAX_PAGES, exec.signal, args.resolve_urls)
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'get_weixin_album_articles',
+    description: '解析微信合集(专辑)页链接,拉取合集内公众号文章列表:标题、规范永久链接(不过期,可直接用于 get_weixin_article_content)、发布时间、付费标记与翻页游标。接口为微信公开页面数据,无需会话预热。',
+    parameters: {
+      album_url: { type: 'string', required: true, description: '微信合集页链接(mp.weixin.qq.com/mp/appmsgalbum 形态,公众号合集页"复制链接"可得)。' },
+      // dsh-tools 参数 DSL 不支持 maximum 关键字,单页条数上限由下方 Math.min 钳制保证。
+      count: { type: 'integer', description: `单页返回条数,默认 ${DEFAULT_ALBUM_COUNT},上限 ${MAX_ALBUM_COUNT}。` },
+      begin_msgid: { type: 'string', description: '翻页游标:上一页结果 next_cursor.begin_msgid,与 begin_itemidx 成对提供。' },
+      begin_itemidx: { type: 'string', description: '翻页游标:上一页结果 next_cursor.begin_itemidx,与 begin_msgid 成对提供。' },
+    },
+    output: jsonOutput(ALBUM_PAGE_OUTPUT_SCHEMA),
+    async execute(args, exec) {
+      const msgid = args.begin_msgid || undefined
+      const itemidx = args.begin_itemidx || undefined
+      if ((msgid === undefined) !== (itemidx === undefined)) {
+        return {
+          album_title: '',
+          account: '',
+          description: '',
+          article_count: 0,
+          articles: [],
+          has_more: false,
+          error: '翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)',
+        }
+      }
+      const count = Math.min(MAX_ALBUM_COUNT, Math.max(1, args.count ?? DEFAULT_ALBUM_COUNT))
+      const cursor = msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
+      return await doAlbumPage(cfg, args.album_url, cursor, count, exec.signal)
     },
   }))
 

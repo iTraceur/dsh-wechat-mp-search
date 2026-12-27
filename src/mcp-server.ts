@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
+import { DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
 import { Config } from './config.js'
 import { DEFAULT_MAX_PAGES, DEFAULT_PAGE, doArticle, doSearch, doSearchAll, MAX_RESOLVE_LINKS, resolveConfig, resolveLinks } from './sogou.js'
 import type { ResolvedConfig } from './types.js'
@@ -71,6 +72,43 @@ function registerSearchTools(server: McpServer, cfg: ResolvedConfig): void {
   )
 }
 
+/** 注册 `get_weixin_album_articles` 合集文章列表工具。 */
+function registerAlbumTool(server: McpServer, cfg: ResolvedConfig): void {
+  server.registerTool(
+    'get_weixin_album_articles',
+    {
+      description:
+        '解析微信合集(专辑)页链接,拉取合集内公众号文章列表:标题、规范永久链接(不过期,可直接用于 get_weixin_article_content)、发布时间、付费标记与翻页游标。接口为微信公开页面数据,无需会话预热。',
+      inputSchema: {
+        album_url: z.string().describe('微信合集页链接(mp.weixin.qq.com/mp/appmsgalbum 形态,公众号合集页"复制链接"可得)'),
+        count: z.number().int().min(1).max(MAX_ALBUM_COUNT).optional().describe(`单页返回条数,默认 ${DEFAULT_ALBUM_COUNT}`),
+        begin_msgid: z.string().optional().describe('翻页游标:上一页结果 next_cursor.begin_msgid,与 begin_itemidx 成对提供'),
+        begin_itemidx: z.string().optional().describe('翻页游标:上一页结果 next_cursor.begin_itemidx,与 begin_msgid 成对提供'),
+      },
+    },
+    async ({ album_url, count, begin_msgid, begin_itemidx }, extra) => {
+      const msgid = begin_msgid || undefined
+      const itemidx = begin_itemidx || undefined
+      if ((msgid === undefined) !== (itemidx === undefined)) {
+        return {
+          content: jsonText({
+            album_title: '',
+            account: '',
+            description: '',
+            article_count: 0,
+            articles: [],
+            has_more: false,
+            error: '翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)',
+          }),
+        }
+      }
+      const cursor = msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
+      const result = await doAlbumPage(cfg, album_url, cursor, count ?? DEFAULT_ALBUM_COUNT, extra.signal)
+      return { content: jsonText(result) }
+    },
+  )
+}
+
 /** 注册 `resolve_weixin_links` 批量链接还原工具。 */
 function registerResolveTool(server: McpServer, cfg: ResolvedConfig): void {
   server.registerTool(
@@ -109,7 +147,7 @@ function registerArticleTool(server: McpServer, cfg: ResolvedConfig): void {
 }
 
 /**
- * 创建已注册四个微信公众号搜索工具的 MCP server。
+ * 创建已注册五个微信公众号搜索工具的 MCP server。
  * 供 stdio 启动与测试(InMemoryTransport)复用。
  * @param config - 可选配置覆盖,字段与 dsh 插件的 `Config` 一致,缺省取默认值。
  * @returns 已完成工具注册、尚未连接 transport 的 `McpServer`。
@@ -120,10 +158,11 @@ export function createMcpServer(config: Partial<ResolvedConfig> = {}): McpServer
     { name: 'dsh-wechat-mp-search', version: PACKAGE_VERSION },
     {
       instructions:
-        '微信公众号搜狗搜索工具:会话预热与跨页复用、请求限速抖动、命中反爬后按指数退避重建会话重试、文章正文缓存。搜狗 2026-12 改版后搜索结果为微信签名直链(数分钟内过期,请及时消费),单页即全部结果。请控制调用频率,仅用于学习研究。',
+        '微信公众号搜狗搜索工具:会话预热与跨页复用、请求限速抖动、命中反爬后按指数退避重建会话重试、文章正文缓存。搜狗 2026-12 改版后搜索结果为微信签名直链(数分钟内过期,请及时消费),单页即全部结果。合集工具走微信公开接口,返回规范永久链接,不过期。请控制调用频率,仅用于学习研究。',
     },
   )
   registerSearchTools(server, cfg)
+  registerAlbumTool(server, cfg)
   registerArticleTool(server, cfg)
   registerResolveTool(server, cfg)
   return server

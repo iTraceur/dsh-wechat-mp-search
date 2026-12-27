@@ -10,6 +10,7 @@ import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
 const LINK_REDIRECT_HTML = fixture('link-redirect.html')
 const SEARCH_PAGE_HTML = fixture('search-page.html')
+const ALBUM_API_JSON = fixture('album-api.json')
 
 /** 零延迟基线自 FAST_DELAYS 派生,新增延迟参数无需再逐 spec 同步。 */
 const FAST_CONFIG: Partial<ResolvedConfig> = {
@@ -45,15 +46,16 @@ afterEach(() => {
 })
 
 describe('createMcpServer', () => {
-  it('listTools 暴露 4 个工具,名称与必填参数和 dsh 入口一致', async () => {
+  it('listTools 暴露 5 个工具,名称与必填参数和 dsh 入口一致', async () => {
     const client = await connectPair()
 
     const { tools } = await client.listTools()
     const byName = new Map(tools.map(tool => [tool.name, tool]))
 
-    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_article_content', 'resolve_weixin_links'])
+    expect([...byName.keys()]).toEqual(['weixin_search', 'weixin_search_all', 'get_weixin_album_articles', 'get_weixin_article_content', 'resolve_weixin_links'])
     expect(byName.get('weixin_search')?.inputSchema).toMatchObject({ type: 'object', required: ['query'] })
     expect(byName.get('weixin_search_all')?.inputSchema).toMatchObject({ type: 'object', required: ['query'] })
+    expect(byName.get('get_weixin_album_articles')?.inputSchema).toMatchObject({ type: 'object', required: ['album_url'] })
     expect(byName.get('get_weixin_article_content')?.inputSchema).toMatchObject({ type: 'object', required: ['real_url'] })
     expect(byName.get('resolve_weixin_links')?.inputSchema).toMatchObject({ type: 'object', required: ['links'] })
   })
@@ -117,6 +119,44 @@ describe('createMcpServer', () => {
     const res = await client.callTool({ name: 'get_weixin_article_content', arguments: { real_url: '' } })
 
     expect(firstText(res)).toBe('获取文章内容失败: 未拿到有效的微信公众号文章链接')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('callTool get_weixin_album_articles 返回合集列表 JSON,且无需会话预热', async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: ALBUM_API_JSON }),
+    )
+    const client = await connectPair()
+
+    const res = await client.callTool({
+      name: 'get_weixin_album_articles',
+      arguments: {
+        album_url:
+          'https://mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=MzI0NTU3NTc5Ng==&album_id=4482506796406177793',
+      },
+    })
+    const parsed = JSON.parse(firstText(res)) as { album_title: string; has_more: boolean; articles: unknown[] }
+
+    expect(parsed.album_title).toBe('智能体设计模式')
+    expect(parsed.has_more).toBe(true)
+    expect(parsed.articles).toHaveLength(3)
+    // 合集接口匿名公开,无会话预热,仅 1 次请求。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('callTool get_weixin_album_articles 游标不成对返回错误说明', async () => {
+    const client = await connectPair()
+
+    const res = await client.callTool({
+      name: 'get_weixin_album_articles',
+      arguments: {
+        album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y',
+        begin_msgid: '1',
+      },
+    })
+    const parsed = JSON.parse(firstText(res)) as { error?: string }
+
+    expect(parsed.error).toContain('成对')
     expect(fetchMock).not.toHaveBeenCalled()
   })
 

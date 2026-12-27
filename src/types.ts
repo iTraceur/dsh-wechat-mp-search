@@ -93,6 +93,54 @@ export interface ResolvedConfig {
   maxPages: number
 }
 
+/** 合集翻页游标:取上一页结果的 `next_cursor` 原样透传。 */
+export interface AlbumCursor {
+  /** 上一页最后一条文章的 msgid。 */
+  begin_msgid: string
+  /** 上一页最后一条文章的 itemidx。 */
+  begin_itemidx: string
+}
+
+/** 合集列表中的单篇文章条目。 */
+export interface AlbumArticle {
+  /** 文章标题。 */
+  title: string
+  /** 规范永久链接(https,无跳转锚点),不过期,可直接用于正文抓取。 */
+  url: string
+  /** 发布时间(由接口的 Unix 秒字符串转为 ISO 8601)。 */
+  create_time: string
+  /** 消息 id(翻页游标组成部分)。 */
+  msgid: string
+  /** 消息内序号(翻页游标组成部分)。 */
+  itemidx: string
+  /** 是否付费订阅文章。 */
+  is_pay_subscribe: boolean
+}
+
+/** 一次合集列表单页拉取的完整结果。 */
+export interface AlbumPageResult {
+  /** 合集标题;接口未返回时为空串。 */
+  album_title: string
+  /** 公众号昵称;接口未返回时为空串。 */
+  account: string
+  /** 合集简介;接口未返回时为空串。 */
+  description: string
+  /** 合集文章总数(接口口径)。 */
+  article_count: number
+  /** 本页文章列表;`error` 非空时必为空数组。 */
+  articles: AlbumArticle[]
+  /** 是否还有下一页(接口 `continue_flag`)。 */
+  has_more: boolean
+  /** 下一页游标;仅 `has_more` 为 true 且本页非空时提供,原样传给下一次调用即可。 */
+  next_cursor?: AlbumCursor
+  /**
+   * 失败原因;调用正常完成(含确实为空的合集)时省略该字段。
+   * 与搜索结果同一失败语义:非法链接、非 200、非 JSON 响应与接口错误码
+   * 都必须落在该字段,避免伪装成空合集。
+   */
+  error?: string
+}
+
 /** 解析出的标题/时间配对(内部使用,尚未绝对化链接)。 */
 export interface RawSearchRow {
   title: string

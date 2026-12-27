@@ -91,6 +91,24 @@ describe('isAntiSpider', () => {
     expect(isAntiSpider(html, 'https://weixin.sogou.com/antispider/?from=weixin')).toBe(true)
   })
 
+  it('2026-12 元宝验证码形态:拦截链落在搜狗 /captcha 或 so.qq.com/captcha 判定为拦截', () => {
+    expect(isAntiSpider('ok', 'https://www.sogou.com/captcha/?m=1&antip=new_hd')).toBe(true)
+    expect(isAntiSpider('ok', 'https://so.qq.com/captcha/news?aid=xx')).toBe(true)
+  })
+
+  it('URL 携带 antip= 风控参数判定为拦截', () => {
+    expect(isAntiSpider('ok', 'https://www.sogou.com/iweixin?tab=weixin_vertical&antip=new_hd')).toBe(true)
+  })
+
+  it('响应体含 seccoderight 结构指纹判定为拦截', () => {
+    expect(isAntiSpider('<div class="seccoderight">安全验证</div>', 'https://www.sogou.com/iweixin?query=x')).toBe(true)
+  })
+
+  it('query 含 captcha 字样的正常 iweixin 页不误判(负例回归)', () => {
+    const html = '<article class="result-card">如何处理验证码页面</article>'
+    expect(isAntiSpider(html, 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=captcha处理')).toBe(false)
+  })
+
   it('空响应体(软拒绝)判定为拦截,触发退避重试', () => {
     expect(isAntiSpider('', 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=x')).toBe(true)
     expect(isAntiSpider('   \n  ', 'https://weixin.sogou.com/weixin')).toBe(true)

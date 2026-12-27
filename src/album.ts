@@ -1,0 +1,201 @@
+/**
+ * 微信公众号合集(专辑)公开接口:单页拉取合集内文章列表。
+ * 接口 `mp.weixin.qq.com/mp/appmsgalbum?action=getalbum&__biz=...&album_id=...&f=json`
+ * 匿名可用、无需登录态或签名(2026-12-27 实测),属于微信官方页面的公开数据,
+ * 与搜狗链路完全独立:不使用会话 cookie、不需要预热、不涉及搜狗反爬。
+ * 返回的文章链接为规范永久链(__biz&mid&idx&sn),不过期,可直接交给正文抓取。
+ * 失败语义与搜索一致:一切失败(非法链接、非 200、非 JSON、接口错误码)都落在
+ * `error` 字段,不伪装成空合集。
+ * @module dsh-wechat-mp-search/album
+ */
+
+import { fetchOnce } from './http.js'
+import type { AlbumArticle, AlbumCursor, AlbumPageResult, ResolvedConfig } from './types.js'
+
+/** 单页文章条数默认值。 */
+export const DEFAULT_ALBUM_COUNT = 20
+
+/** 单页文章条数硬上限;接口本身不设上限,dsh/MCP 两形态的工具层共用此钳制。 */
+export const MAX_ALBUM_COUNT = 100
+
+/** 合集接口路径;仅接受挂在该路径下的页面链接作为入口。 */
+const ALBUM_PATH = '/mp/appmsgalbum'
+
+/** 构造一个空骨架结果,错误路径共用,保证字段完整。 */
+function emptyResult(): AlbumPageResult {
+  return { album_title: '', account: '', description: '', article_count: 0, articles: [], has_more: false }
+}
+
+/**
+ * 从微信合集页链接中解析出 `__biz` 与 `album_id`。
+ * 只接受 `mp.weixin.qq.com/mp/appmsgalbum` 路径下的链接(浏览器"复制链接"
+ * 得到的形态,容忍 scene 等噪声参数与 `#wechat_redirect` 锚点)。
+ * @param input - 合集页链接。
+ * @returns 公众号 biz 与合集 id。
+ * @throws 链接非法、域/路径不符或缺关键参数时。
+ */
+export function parseAlbumUrl(input: string): { biz: string; albumId: string } {
+  let url: URL
+  try {
+    url = new URL(input)
+  } catch {
+    throw new Error('无法解析合集链接:不是合法 URL')
+  }
+  if (url.hostname.toLowerCase() !== 'mp.weixin.qq.com' || url.pathname !== ALBUM_PATH) {
+    throw new Error('无法解析合集链接:不是微信合集页链接(mp.weixin.qq.com/mp/appmsgalbum)')
+  }
+  const biz = url.searchParams.get('__biz')?.trim() ?? ''
+  const albumId = url.searchParams.get('album_id')?.trim() ?? ''
+  if (biz === '' || albumId === '') {
+    throw new Error('无法解析合集链接:缺少 __biz 或 album_id 参数')
+  }
+  return { biz, albumId }
+}
+
+/**
+ * 合集接口响应中单条文章的原始形状(全部字段按字符串提供,防御性读取)。
+ */
+interface RawAlbumArticle {
+  title?: unknown
+  url?: unknown
+  create_time?: unknown
+  msgid?: unknown
+  itemidx?: unknown
+  is_pay_subscribe?: unknown
+}
+
+/** 把接口返回的字符串布尔("1"/其他)映射为 JS 布尔。 */
+function toBool(value: unknown): boolean {
+  return value === '1' || value === 1
+}
+
+/** 把接口的 Unix 秒字符串转为 ISO 8601;非法值回退空串。 */
+function toIsoTime(value: unknown): string {
+  const seconds = Number(value)
+  if (!Number.isFinite(seconds) || seconds <= 0) return ''
+  return new Date(seconds * 1000).toISOString()
+}
+
+/**
+ * 清洗文章链接:微信返回 http 协议(纯 http 访问会被 mp.weixin.qq.com 直接
+ * 断开连接,必须升级 https),并去掉无语义的 `#rd` 跳转锚点。
+ */
+function normalizeArticleUrl(value: unknown): string {
+  if (typeof value !== 'string' || value === '') return ''
+  return value.replace(/^http:\/\//, 'https://').replace(/#rd$/, '')
+}
+
+/** 把接口的单条文章映射为对外条目;缺字段落空值,不臆造。 */
+function toAlbumArticle(raw: RawAlbumArticle): AlbumArticle {
+  return {
+    title: typeof raw.title === 'string' ? raw.title : '',
+    url: normalizeArticleUrl(raw.url),
+    create_time: toIsoTime(raw.create_time),
+    msgid: typeof raw.msgid === 'string' ? raw.msgid : '',
+    itemidx: typeof raw.itemidx === 'string' ? raw.itemidx : '',
+    is_pay_subscribe: toBool(raw.is_pay_subscribe),
+  }
+}
+
+/**
+ * 拉取一页合集文章列表。
+ * 请求直指 mp.weixin.qq.com 公开接口:不携带、也不收集会话 cookie(该域不在
+ * cookie 白名单),无需会话预热;失败语义见模块注释。
+ * @param cfg - 已解析默认值的插件配置(仅取 UA、超时与响应体上限)。
+ * @param albumUrl - 微信合集页链接(自动解析 `__biz`/`album_id`)。
+ * @param cursor - 翻页游标,取上一页结果 `next_cursor` 原样传入;缺省取第一页。
+ * @param count - 单页条数,默认 {@link DEFAULT_ALBUM_COUNT}。
+ * @param signal - 可选取消信号。
+ * @returns 单页结果;失败时 `error` 非空且文章列表为空。
+ */
+export async function doAlbumPage(
+  cfg: ResolvedConfig,
+  albumUrl: string,
+  cursor?: AlbumCursor,
+  count: number = DEFAULT_ALBUM_COUNT,
+  signal?: AbortSignal,
+): Promise<AlbumPageResult> {
+  let biz: string
+  let albumId: string
+  try {
+    const parsed = parseAlbumUrl(albumUrl)
+    biz = parsed.biz
+    albumId = parsed.albumId
+  } catch (err) {
+    return { ...emptyResult(), error: err instanceof Error ? err.message : String(err) }
+  }
+
+  let status: number
+  let body: string
+  try {
+    const res = await fetchOnce('https://mp.weixin.qq.com/mp/appmsgalbum', {
+      headers: {
+        'User-Agent': cfg.userAgent,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+      params: {
+        action: 'getalbum',
+        __biz: biz,
+        album_id: albumId,
+        count,
+        f: 'json',
+        ...(cursor ?? {}),
+      },
+      timeoutMs: cfg.requestTimeoutMs,
+      maxBodyBytes: cfg.maxOutputBytes,
+      signal,
+    })
+    status = res.status
+    body = res.body
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err)
+    return { ...emptyResult(), error: `合集接口请求失败: ${text}` }
+  }
+
+  if (status !== 200) {
+    return { ...emptyResult(), error: `合集接口返回 HTTP ${status}` }
+  }
+
+  let data: {
+    base_resp?: { ret?: unknown }
+    getalbum_resp?: {
+      article_list?: unknown
+      continue_flag?: unknown
+      base_info?: { title?: unknown; nickname?: unknown; description?: unknown; article_count?: unknown }
+    }
+  }
+  try {
+    data = JSON.parse(body)
+  } catch {
+    return { ...emptyResult(), error: '合集接口返回了无法解析的内容(可能被验证页拦截)' }
+  }
+
+  const ret = data.base_resp?.ret
+  if (ret !== 0 && ret !== undefined) {
+    return { ...emptyResult(), error: `合集接口返回错误码 ret=${String(ret)}(请检查合集链接是否有效)` }
+  }
+  const resp = data.getalbum_resp
+  if (resp === undefined) {
+    return { ...emptyResult(), error: '合集接口响应缺少数据' }
+  }
+
+  const rawList = Array.isArray(resp.article_list) ? (resp.article_list as RawAlbumArticle[]) : []
+  const articles = rawList.map(toAlbumArticle)
+  const info = resp.base_info ?? {}
+  const hasMore = resp.continue_flag === '1'
+  const last = articles.at(-1)
+
+  const result: AlbumPageResult = {
+    album_title: typeof info.title === 'string' ? info.title : '',
+    account: typeof info.nickname === 'string' ? info.nickname : '',
+    description: typeof info.description === 'string' ? info.description : '',
+    article_count: Number(info.article_count) || 0,
+    articles,
+    has_more: hasMore,
+  }
+  if (hasMore && last !== undefined && last.msgid !== '' && last.itemidx !== '') {
+    result.next_cursor = { begin_msgid: last.msgid, begin_itemidx: last.itemidx }
+  }
+  return result
+}

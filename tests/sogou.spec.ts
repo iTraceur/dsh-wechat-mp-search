@@ -150,7 +150,7 @@ describe('doSearch', () => {
     const result = await doSearch(FAST_CONFIG, '测试关键词', 1)
 
     expect(result.blocked).toBe(true)
-    const searched = fetchMock.mock.calls.some(call => String(call[0]).includes('/weixin?'))
+    const searched = fetchMock.mock.calls.some(call => String(call[0]).includes('/iweixin?'))
     expect(searched).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
@@ -256,6 +256,20 @@ describe('doSearch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 
+  it('2026-12 改版后搜索请求直指 www.sogou.com/iweixin 且携带 tab=weixin_vertical', async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ body: '' })) // 预热
+      .mockResolvedValueOnce(mockResponse({ body: ONE_ROW_SEARCH_HTML }))
+      .mockResolvedValueOnce(mockResponse({ body: LINK_REDIRECT_HTML }))
+
+    await doSearch(FAST_CONFIG, '人工智能', 1)
+
+    const searchUrl = new URL(String(fetchMock.mock.calls[1]?.[0]))
+    expect(`${searchUrl.origin}${searchUrl.pathname}`).toBe('https://www.sogou.com/iweixin')
+    expect(searchUrl.searchParams.get('tab')).toBe('weixin_vertical')
+    expect(searchUrl.searchParams.get('query')).toBe('人工智能')
+  })
+
   it('每次重试尝试都先重新预热会话', async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ body: '' })) // 第 1 次尝试预热
@@ -274,8 +288,8 @@ describe('doSearch', () => {
     expect(firstUrl).toBe('https://weixin.sogou.com/')
     expect(thirdUrl).toBe('https://weixin.sogou.com/')
     expect(fifthUrl).toBe('https://weixin.sogou.com/')
-    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/weixin')
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/weixin')
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/iweixin')
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/iweixin')
   })
 
   it('iweixin 新结构:result-card 直链即真实链接,不再逐条解析跳转页', async () => {

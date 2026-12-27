@@ -138,6 +138,24 @@ describe('fetchOnce 跳转与 cookie 作用域', () => {
     }
   })
 
+  it('www.sogou.com 属 cookie 白名单:携带会话 cookie 并采集其 Set-Cookie(2026-12 iweixin 迁移)', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({
+      status: 200,
+      url: 'https://www.sogou.com/iweixin?tab=weixin_vertical&query=x',
+      body: 'ok',
+      setCookies: ['SNUID=new; Path=/'],
+    }))
+
+    const res = await fetchOnce('https://www.sogou.com/iweixin?tab=weixin_vertical&query=x', {
+      timeoutMs: 5000,
+      cookieHeader: 'SNUID=old; SUV=abc',
+    })
+
+    expect(res.status).toBe(200)
+    expect((fetchMock.mock.calls[0]?.[1] as { headers: Record<string, string> }).headers.Cookie).toBe('SNUID=old; SUV=abc')
+    expect(res.setCookies).toEqual(['SNUID=new; Path=/'])
+  })
+
   it('跨域跳转:目标 host 不在白名单时不带会话 cookie(防外泄)', async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({
