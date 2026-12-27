@@ -221,6 +221,36 @@ describe('weixin_search_all 的 max_pages 硬上限', () => {
       expect(result.error).toContain('成对')
       expect(fetchMock).not.toHaveBeenCalled()
     })
+
+    it('count=0 钳制为下界 1(DSL 无 minimum,下界由工具层保证)', async () => {
+      fetchMock.mockImplementation(async () =>
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+      )
+      const album = getTool('get_weixin_album_articles')
+
+      await album.execute(
+        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', count: 0 },
+        exec,
+      )
+
+      const u = new URL(String(fetchMock.mock.calls[0]?.[0]))
+      expect(u.searchParams.get('count')).toBe('1')
+    })
+
+    it('count 超上限钳制为 100', async () => {
+      fetchMock.mockImplementation(async () =>
+        mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: fixture('album-api.json') }),
+      )
+      const album = getTool('get_weixin_album_articles')
+
+      await album.execute(
+        { album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y', count: 500 },
+        exec,
+      )
+
+      const u = new URL(String(fetchMock.mock.calls[0]?.[0]))
+      expect(u.searchParams.get('count')).toBe('100')
+    })
   })
 
   it('args.max_pages 无法突破插件配置的 maxPages 硬上限', async () => {

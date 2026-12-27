@@ -27,6 +27,21 @@ function emptyResult(): AlbumPageResult {
 }
 
 /**
+ * 构造失败结果(空骨架 + 失败原因):`AlbumPageResult` 失败形状的唯一定义点,
+ * 本模块错误路径与 dsh/MCP 两入口共用,新增结果字段只需改 `emptyResult` 一处。
+ * @param error - 失败原因。
+ * @returns `error` 非空、文章列表为空的完整结果。
+ */
+export function albumError(error: string): AlbumPageResult {
+  return { ...emptyResult(), error }
+}
+
+/** 运行时对象判定:排除 null 与原始值,`JSON.parse` 结果的结构收窄共用。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+/**
  * 从微信合集页链接中解析出 `__biz` 与 `album_id`。
  * 只接受 `mp.weixin.qq.com/mp/appmsgalbum` 路径下的链接(浏览器"复制链接"
  * 得到的形态,容忍 scene 等噪声参数与 `#wechat_redirect` 锚点)。
@@ -122,7 +137,7 @@ export async function doAlbumPage(
     biz = parsed.biz
     albumId = parsed.albumId
   } catch (err) {
-    return { ...emptyResult(), error: err instanceof Error ? err.message : String(err) }
+    return albumError(err instanceof Error ? err.message : String(err))
   }
 
   let status: number
@@ -140,7 +155,11 @@ export async function doAlbumPage(
         album_id: albumId,
         count,
         f: 'json',
-        ...(cursor ?? {}),
+        // 显式取两键而非整对象展开:直接调用场景下游标可能残留额外属性,
+        // 展开会覆盖 count/f 等固定参数或向请求注入未知参数。
+        ...(cursor === undefined
+          ? {}
+          : { begin_msgid: cursor.begin_msgid, begin_itemidx: cursor.begin_itemidx }),
       },
       timeoutMs: cfg.requestTimeoutMs,
       maxBodyBytes: cfg.maxOutputBytes,
@@ -150,40 +169,48 @@ export async function doAlbumPage(
     body = res.body
   } catch (err) {
     const text = err instanceof Error ? err.message : String(err)
-    return { ...emptyResult(), error: `合集接口请求失败: ${text}` }
+    return albumError(`合集接口请求失败: ${text}`)
   }
 
   if (status !== 200) {
-    return { ...emptyResult(), error: `合集接口返回 HTTP ${status}` }
+    return albumError(`合集接口返回 HTTP ${status}`)
   }
 
-  let data: {
-    base_resp?: { ret?: unknown }
-    getalbum_resp?: {
-      article_list?: unknown
-      continue_flag?: unknown
-      base_info?: { title?: unknown; nickname?: unknown; description?: unknown; article_count?: unknown }
-    }
-  }
+  let data: unknown
   try {
     data = JSON.parse(body)
   } catch {
-    return { ...emptyResult(), error: '合集接口返回了无法解析的内容(可能被验证页拦截)' }
+    return albumError('合集接口返回了无法解析的内容(可能被验证页拦截)')
+  }
+  // 语法合法不等于结构可信:顶层为 null/原始值、getalbum_resp 为 null、列表混入
+  // 非对象元素,都不得让属性访问的 TypeError 击穿"一切失败落 error 字段"的契约。
+  if (!isRecord(data)) {
+    return albumError('合集接口返回了无法解析的内容(可能被验证页拦截)')
+  }
+  const envelope = data as {
+    base_resp?: { ret?: unknown }
+    getalbum_resp?: unknown
   }
 
-  const ret = data.base_resp?.ret
+  const ret = envelope.base_resp?.ret
   if (ret !== 0 && ret !== undefined) {
-    return { ...emptyResult(), error: `合集接口返回错误码 ret=${String(ret)}(请检查合集链接是否有效)` }
+    return albumError(`合集接口返回错误码 ret=${String(ret)}(请检查合集链接是否有效)`)
   }
-  const resp = data.getalbum_resp
-  if (resp === undefined) {
-    return { ...emptyResult(), error: '合集接口响应缺少数据' }
+  const resp = envelope.getalbum_resp
+  if (!isRecord(resp)) {
+    return albumError('合集接口响应缺少数据')
+  }
+  const album = resp as {
+    article_list?: unknown
+    continue_flag?: unknown
+    base_info?: unknown
   }
 
-  const rawList = Array.isArray(resp.article_list) ? (resp.article_list as RawAlbumArticle[]) : []
-  const articles = rawList.map(toAlbumArticle)
-  const info = resp.base_info ?? {}
-  const hasMore = resp.continue_flag === '1'
+  const rawList = Array.isArray(album.article_list) ? (album.article_list as unknown[]) : []
+  // 单条脏元素只丢弃该条(与字段级宽容映射同一哲学),不因脏数据整页失败。
+  const articles = rawList.filter(isRecord).map(toAlbumArticle)
+  const info = isRecord(album.base_info) ? album.base_info : {}
+  const hasMore = album.continue_flag === '1'
   const last = articles.at(-1)
 
   const result: AlbumPageResult = {

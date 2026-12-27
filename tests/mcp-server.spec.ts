@@ -160,6 +160,27 @@ describe('createMcpServer', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('callTool count 超上限自动钳制为 100 而非拒参', async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ url: 'https://mp.weixin.qq.com/mp/appmsgalbum', body: ALBUM_API_JSON }),
+    )
+    const client = await connectPair()
+
+    const res = await client.callTool({
+      name: 'get_weixin_album_articles',
+      arguments: {
+        album_url: 'https://mp.weixin.qq.com/mp/appmsgalbum?__biz=x&album_id=y',
+        count: 500,
+      },
+    })
+    const parsed = JSON.parse(firstText(res)) as { articles: unknown[] }
+
+    expect(res.isError).toBeUndefined()
+    expect(parsed.articles).toHaveLength(3)
+    const u = new URL(String(fetchMock.mock.calls[0]?.[0]))
+    expect(u.searchParams.get('count')).toBe('100')
+  })
+
   it('参数校验:缺少必填 query 时返回 isError 而非抛出异常', async () => {
     const client = await connectPair()
 

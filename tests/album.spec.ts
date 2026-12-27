@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_ALBUM_COUNT, doAlbumPage, parseAlbumUrl } from '../src/album.ts'
+import type { AlbumCursor } from '../src/types.ts'
 import { resolveConfig } from '../src/sogou.ts'
 import { FAST_DELAYS, fixture, mockResponse } from './helpers/mock-response.ts'
 
@@ -148,5 +149,52 @@ describe('doAlbumPage', () => {
     const res = await doAlbumPage(cfg, ALBUM_URL)
 
     expect(res.error).toContain('-1')
+  })
+
+  it('合法 JSON 但顶层为 null/原始值时返回 error 而非抛出(结构守卫)', async () => {
+    for (const body of ['null', '3', '"str"']) {
+      fetchMock.mockResolvedValueOnce(mockResponse({ body }))
+      const res = await doAlbumPage(cfg, ALBUM_URL)
+      expect(res.error).toContain('无法解析')
+    }
+  })
+
+  it('getalbum_resp 为 null 时返回 error 而非抛出', async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ body: JSON.stringify({ base_resp: { ret: 0 }, getalbum_resp: null }) }),
+    )
+
+    const res = await doAlbumPage(cfg, ALBUM_URL)
+
+    expect(res.error).toContain('缺少数据')
+    expect(res.articles).toEqual([])
+  })
+
+  it('article_list 混入 null/非对象元素时跳过脏行,正常行保留', async () => {
+    const parsed = JSON.parse(FIXTURE) as { getalbum_resp: { article_list: unknown[] } }
+    parsed.getalbum_resp.article_list = [null, 42, ...parsed.getalbum_resp.article_list]
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: JSON.stringify(parsed) }))
+
+    const res = await doAlbumPage(cfg, ALBUM_URL)
+
+    expect(res.error).toBeUndefined()
+    expect(res.articles).toHaveLength(3)
+    expect(res.articles[0]?.msgid).toBe('2247484583')
+  })
+
+  it('游标对象残留额外属性不会污染请求参数(显式取两键)', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ body: FIXTURE }))
+
+    const dirty = { begin_msgid: 'm1', begin_itemidx: '2', count: 999, f: 'html', action: 'hack' } as unknown as AlbumCursor
+    await doAlbumPage(cfg, ALBUM_URL, dirty)
+
+    const u = new URL(fetchMock.mock.calls[0]![0] as string)
+    expect(u.searchParams.get('count')).toBe(String(DEFAULT_ALBUM_COUNT))
+    expect(u.searchParams.get('f')).toBe('json')
+    expect(u.searchParams.get('action')).toBe('getalbum')
+    expect(u.searchParams.get('begin_msgid')).toBe('m1')
+    expect(u.searchParams.get('begin_itemidx')).toBe('2')
+    const knownKeys = ['action', '__biz', 'album_id', 'count', 'f', 'begin_msgid', 'begin_itemidx']
+    expect([...u.searchParams.keys()].filter(key => !knownKeys.includes(key))).toEqual([])
   })
 })

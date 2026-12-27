@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
+import { albumError, DEFAULT_ALBUM_COUNT, doAlbumPage, MAX_ALBUM_COUNT } from './album.js'
 import {
   DEFAULT_MAX_PAGES,
   DEFAULT_PAGE,
@@ -194,16 +194,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       const msgid = args.begin_msgid || undefined
       const itemidx = args.begin_itemidx || undefined
       if ((msgid === undefined) !== (itemidx === undefined)) {
-        return {
-          album_title: '',
-          account: '',
-          description: '',
-          article_count: 0,
-          articles: [],
-          has_more: false,
-          error: '翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)',
-        }
+        return albumError('翻页游标 begin_msgid 与 begin_itemidx 必须成对提供(即上一页结果中的 next_cursor)')
       }
+      // dsh-tools 的 integer 校验在参数边界挡下非整数(NaN/Infinity/小数);
+      // DSL 无 minimum/maximum 关键字,范围钳制由此处保证。
       const count = Math.min(MAX_ALBUM_COUNT, Math.max(1, args.count ?? DEFAULT_ALBUM_COUNT))
       const cursor = msgid !== undefined && itemidx !== undefined ? { begin_msgid: msgid, begin_itemidx: itemidx } : undefined
       return await doAlbumPage(cfg, args.album_url, cursor, count, exec.signal)
